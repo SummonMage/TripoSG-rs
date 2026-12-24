@@ -1,5 +1,6 @@
 #[cfg(feature = "vulkan")]
 pub mod attention;
+pub mod gguf;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
 pub mod input;
