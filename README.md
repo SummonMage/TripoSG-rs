@@ -23,6 +23,9 @@ axis. Reducing steps, tokens, or grid resolution reduces compute but can
 degrade geometry or miss thin parts. Very low token counts are useful only
 for exercising the pipeline, not for evaluating shape quality.
 Use `--resolution 256` or `--resolution 512` for a denser surface grid.
+The 1024, 1536, and 2048 presets stream refined surface tiles instead of
+allocating a full-resolution volume. The mesh still grows with surface
+complexity. Features missed by coarse sampling won't be recovered by refinement.
 These increase SDF decode time and host memory use without changing the
 denoised latents or adding texture.
 `--guidance 1` disables classifier-free

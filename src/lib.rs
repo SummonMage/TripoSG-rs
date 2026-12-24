@@ -5,9 +5,12 @@ pub mod gguf;
 pub mod gpu;
 pub mod input;
 pub mod mesh;
-mod model;
+pub mod model;
 mod noise;
 pub mod q4;
 mod surface;
 
-pub use model::{Options, generate};
+pub use model::{
+    Cancelled, Options, Progress, Stage, generate, generate_with_progress,
+    generate_with_progress_and_vram_limit,
+};

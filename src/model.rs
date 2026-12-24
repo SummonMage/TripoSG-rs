@@ -1,6 +1,6 @@
 use std::{
-    collections::HashMap, error::Error, fs::File, io::Read, os::unix::fs::FileExt, path::Path,
-    time::Instant,
+    collections::HashMap, error::Error, fs::File, io::Read, ops::ControlFlow,
+    os::unix::fs::FileExt, path::Path, time::Instant,
 };
 
 use candle_core::{DType, Device, Tensor};
@@ -35,6 +35,50 @@ impl Default for Options {
         }
     }
 }
+
+impl Options {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=1000).contains(&self.steps)
+            || !(1..=2048).contains(&self.tokens)
+            || !valid_resolution(self.resolution)
+            || !self.guidance.is_finite()
+            || self.guidance < 1.
+        {
+            return Err(
+                "expected steps 1..1000, tokens 1..2048, resolution 8..128 or one of 256, 512, 1024, 1536, 2048, and finite guidance >= 1"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stage {
+    Preparing,
+    Encoding,
+    Denoising,
+    Decoding,
+    Extracting,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Progress {
+    pub stage: Stage,
+    pub completed: usize,
+    pub total: Option<usize>,
+}
+
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TripoSG generation cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
 
 #[derive(serde::Deserialize)]
 struct TensorInfo {
@@ -134,10 +178,20 @@ impl Weights {
 struct Attention {
     #[cfg(feature = "vulkan")]
     gpu: Option<crate::gpu::Vulkan>,
+    #[cfg(feature = "vulkan")]
+    vram_limit_bytes: Option<u64>,
 }
 
 impl Attention {
+    #[cfg(test)]
     fn open(vulkan: bool) -> Result<Self> {
+        Self::open_with_limit(vulkan, None)
+    }
+
+    fn open_with_limit(vulkan: bool, vram_limit_bytes: Option<u64>) -> Result<Self> {
+        if !vulkan && vram_limit_bytes.is_some() {
+            return Err("a Vulkan buffer budget requires Vulkan inference".into());
+        }
         #[cfg(not(feature = "vulkan"))]
         if vulkan {
             return Err("--vulkan requires building with --features vulkan".into());
@@ -149,6 +203,8 @@ impl Attention {
             } else {
                 None
             },
+            #[cfg(feature = "vulkan")]
+            vram_limit_bytes,
         })
     }
 
@@ -169,6 +225,15 @@ impl Attention {
                 key_tokens: nk,
                 channels: d,
             };
+            if let Some(limit) = self.vram_limit_bytes {
+                let required = ((3 * nq + 2 * nk) * width * size_of::<f32>() + 16) as u64;
+                if required > limit {
+                    return Err(format!(
+                        "Vulkan attention requires {required} buffer bytes, exceeding the {limit}-byte limit"
+                    )
+                    .into());
+                }
+            }
             let flat = |x: &Tensor| x.flatten_all()?.to_vec1::<f32>();
             let out = gpu.attention(shape, &flat(&q)?, &flat(&k)?, &flat(&v)?)?;
             return Ok(Tensor::from_vec(out, (heads, nq, d), CPU)?
@@ -191,8 +256,7 @@ impl Attention {
     }
 }
 
-fn pixels(path: &Path) -> Result<Tensor> {
-    let rgba = image::open(path)?.into_rgba8();
+fn pixels(rgba: &RgbaImage) -> Result<Tensor> {
     // Reuse the alpha-mask crop, but composite onto the white background used
     // by TripoSG before applying the DINOv2 processor's 256 -> 224 center crop.
     let inverted = RgbaImage::from_fn(rgba.width(), rgba.height(), |x, y| {
@@ -218,7 +282,12 @@ fn pixels(path: &Path) -> Result<Tensor> {
     Ok(Tensor::from_vec(data, (1, 3, 224, 224), CPU)?)
 }
 
-fn encode(w: &Weights, a: &Attention, pixels: &Tensor) -> Result<Tensor> {
+fn encode(
+    w: &Weights,
+    a: &Attention,
+    pixels: &Tensor,
+    mut progress: impl FnMut(usize) -> Result<()>,
+) -> Result<Tensor> {
     let p = "embeddings.patch_embeddings.projection";
     let patches = Conv2d::new(
         w.get(&format!("{p}.weight"))?,
@@ -287,6 +356,7 @@ fn encode(w: &Weights, a: &Attention, pixels: &Tensor) -> Result<Tensor> {
         let h = w.project(&format!("{p}.mlp.fc1"), &h)?.gelu_erf()?;
         let h = w.project(&format!("{p}.mlp.fc2"), &h)?;
         x = (x + h.broadcast_mul(&w.get(&format!("{p}.layer_scale2.lambda1"))?)?)?;
+        progress(i + 1)?;
     }
     w.norm("layernorm", &x, 1e-6)
 }
@@ -469,7 +539,12 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn load(w: &Weights, a: &Attention, z: &Tensor) -> Result<Self> {
+    fn load(
+        w: &Weights,
+        a: &Attention,
+        z: &Tensor,
+        mut progress: impl FnMut(usize) -> Result<()>,
+    ) -> Result<Self> {
         let mut z = w.project("post_quant", z)?;
         let norm = |p: &str| -> Result<_> {
             Ok((w.get(&format!("{p}.weight"))?, w.get(&format!("{p}.bias"))?))
@@ -480,11 +555,13 @@ impl Decoder {
             let h = w.norm(&format!("{p}.norm1"), &z, EPS)?;
             z = (z + attn.self_attention(a, &h)?)?;
             z = ffn(w, &p, &z)?;
+            progress(i + 1)?;
         }
         let p = "decoder.blocks.16";
         let attn_path = format!("{p}.attn2");
         let attn = ProjectedAttention::load(w, &attn_path, 8, false)?;
         let kv = attn.kv(&w.norm(&format!("{attn_path}.norm_cross"), &z, EPS)?)?;
+        progress(17)?;
         Ok(Self {
             block: DecoderBlock {
                 attn,
@@ -524,30 +601,88 @@ impl Decoder {
 }
 
 fn valid_resolution(resolution: usize) -> bool {
-    (8..=128).contains(&resolution) || matches!(resolution, 256 | 512)
+    (8..=128).contains(&resolution) || matches!(resolution, 256 | 512 | 1024 | 1536 | 2048)
 }
 
 /// Generate a mesh from a masked image and the official TripoSG safetensors.
 pub fn generate(root: &Path, input: &Path, options: Options) -> Result<Mesh> {
-    if !(1..=1000).contains(&options.steps)
-        || !(1..=2048).contains(&options.tokens)
-        || !valid_resolution(options.resolution)
-        || !options.guidance.is_finite()
-        || options.guidance < 1.
-    {
-        return Err(
-            "expected steps 1..1000, tokens 1..2048, resolution 8..128, 256, or 512, and finite guidance >= 1"
-                .into(),
-        );
-    }
+    options.validate()?;
+    let input = image::open(input)?.into_rgba8();
     let stamp = Instant::now();
-    let a = Attention::open(options.vulkan)?;
+    generate_with_progress(root, &input, options, |p| {
+        let elapsed = stamp.elapsed().as_secs_f32();
+        match p {
+            Progress {
+                stage: Stage::Encoding,
+                completed: 24,
+                ..
+            } => {
+                eprintln!("image encoded in {elapsed:.1}s");
+            }
+            Progress {
+                stage: Stage::Denoising,
+                completed,
+                total: Some(total),
+            } if completed != 0 => {
+                eprintln!("flow {completed}/{total} ({elapsed:.1}s)");
+            }
+            Progress {
+                stage: Stage::Extracting,
+                completed: 0,
+                ..
+            } => {
+                eprintln!("decoding SDF grid ({elapsed:.1}s)");
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    })
+}
+
+/// Generate from an in-memory masked image. Return `Break(())` at a progress
+/// checkpoint to stop generation without returning a partial mesh.
+pub fn generate_with_progress(
+    root: &Path,
+    input: &RgbaImage,
+    options: Options,
+    progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<Mesh> {
+    generate_with_progress_and_vram_limit(root, input, options, None, progress)
+}
+
+/// Like [`generate_with_progress`], with a limit on explicitly allocated Vulkan
+/// inference buffers per dispatch. This is not a limit on driver overhead or on
+/// other GPU processes.
+pub fn generate_with_progress_and_vram_limit(
+    root: &Path,
+    input: &RgbaImage,
+    options: Options,
+    vram_limit_bytes: Option<u64>,
+    mut progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<Mesh> {
+    options.validate()?;
+    let mut emit = |stage, completed, total| -> Result<()> {
+        if progress(Progress {
+            stage,
+            completed,
+            total,
+        })
+        .is_break()
+        {
+            return Err(Cancelled.into());
+        }
+        Ok(())
+    };
+    emit(Stage::Preparing, 0, None)?;
+    let a = Attention::open_with_limit(options.vulkan, vram_limit_bytes)?;
+    emit(Stage::Encoding, 0, Some(24))?;
     let image = encode(
         &Weights::open(root, "image_encoder_dinov2/model.safetensors")?,
         &a,
         &pixels(input)?,
+        |n| emit(Stage::Encoding, n, Some(24)),
     )?;
-    eprintln!("image encoded in {:.1}s", stamp.elapsed().as_secs_f32());
+    emit(Stage::Denoising, 0, Some(options.steps))?;
     let mut rng = Noise::new(options.seed);
     let mut z = Tensor::from_vec(rng.latent(options.tokens * 64), (options.tokens, 64), CPU)?;
     {
@@ -578,19 +713,23 @@ pub fn generate(root: &Path, input: &Path, options: Options) -> Result<Mesh> {
                 (&uncond + ((pred - &uncond)? * options.guidance)?)?
             };
             z = (z + (pred / options.steps as f64)?)?;
-            eprintln!(
-                "flow {}/{} ({:.1}s)",
-                i + 1,
-                options.steps,
-                stamp.elapsed().as_secs_f32()
-            );
+            emit(Stage::Denoising, i + 1, Some(options.steps))?;
         }
     }
+    emit(Stage::Decoding, 0, Some(17))?;
     let w = Weights::open(root, "vae/diffusion_pytorch_model.safetensors")?;
-    let decoder = Decoder::load(&w, &a, &z)?;
+    let decoder = Decoder::load(&w, &a, &z, |n| emit(Stage::Decoding, n, Some(17)))?;
     drop(w);
-    eprintln!("decoding SDF grid ({:.1}s)", stamp.elapsed().as_secs_f32());
-    surface::extract(options.resolution, |points| decoder.eval(&a, points))
+    emit(Stage::Extracting, 0, None)?;
+    let mut batches = 0;
+    let mesh = surface::extract(options.resolution, |points| {
+        let values = decoder.eval(&a, points)?;
+        batches += 1;
+        emit(Stage::Extracting, batches, None)?;
+        Ok(values)
+    })?;
+    emit(Stage::Extracting, batches, Some(batches))?;
+    Ok(mesh)
 }
 
 #[cfg(test)]
@@ -602,10 +741,45 @@ mod tests {
         assert!(valid_resolution(128));
         assert!(valid_resolution(256));
         assert!(valid_resolution(512));
+        for resolution in [1024, 1536, 2048] {
+            Options {
+                resolution,
+                ..Options::default()
+            }
+            .validate()
+            .unwrap();
+        }
         assert!(!valid_resolution(255));
         assert!(!valid_resolution(257));
         assert!(!valid_resolution(511));
         assert!(!valid_resolution(513));
+        assert!(!valid_resolution(1025));
+        assert!(!valid_resolution(1535));
+        assert!(!valid_resolution(2049));
+    }
+
+    #[test]
+    fn cancelled_at_first_checkpoint_before_model_access() {
+        let input = RgbaImage::new(1, 1);
+        let mut seen = Vec::new();
+        let result = generate_with_progress(
+            Path::new("missing-model"),
+            &input,
+            Options::default(),
+            |p| {
+                seen.push(p);
+                ControlFlow::Break(())
+            },
+        );
+        assert!(result.err().unwrap().is::<Cancelled>());
+        assert_eq!(
+            seen,
+            [Progress {
+                stage: Stage::Preparing,
+                completed: 0,
+                total: None
+            }]
+        );
     }
 
     #[test]
@@ -629,7 +803,7 @@ mod tests {
         let z = Tensor::from_vec(values, (tokens, 64), CPU)?;
         let a = Attention::open(cfg!(feature = "vulkan"))?;
         let w = Weights::open(&root, "vae/diffusion_pytorch_model.safetensors")?;
-        let decoder = Decoder::load(&w, &a, &z)?;
+        let decoder = Decoder::load(&w, &a, &z, |_| Ok(()))?;
         let resolution = std::env::var("TRIPOSG_PROBE_RESOLUTION")
             .ok()
             .map(|s| s.parse::<usize>())
@@ -673,12 +847,13 @@ mod tests {
             Ok(())
         };
         let a = Attention::open(false)?;
-        let px = pixels(&input)?;
+        let px = pixels(&image::open(input)?.into_rgba8())?;
         save("pixels.f32", &px)?;
         let image = encode(
             &Weights::open(&root, "image_encoder_dinov2/model.safetensors")?,
             &a,
             &px,
+            |_| Ok(()),
         )?;
         save("image.f32", &image)?;
         let z = Tensor::from_vec(Noise::new(17).latent(64 * 64), (64, 64), CPU)?;
@@ -696,6 +871,7 @@ mod tests {
             &Weights::open(&root, "vae/diffusion_pytorch_model.safetensors")?,
             &a,
             &z,
+            |_| Ok(()),
         )?;
         let points = [[0., 0., 0.], [0.13, 0.25, 0.4], [-0.1, 0.4, 0.3]];
         save("sdf.f32", &Tensor::new(decoder.eval(&a, &points)?, CPU)?)?;
