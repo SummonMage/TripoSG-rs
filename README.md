@@ -31,10 +31,12 @@ denoised latents or adding texture.
 `--guidance 1` disables classifier-free
 guidance and runs one flow prediction per step rather than two.
 
-Build with `--features vulkan` and pass `--vulkan` to run tiled attention on a
-Vulkan device. This first port still runs projections, normalization, and the
-MLP on the CPU, with transfers around attention. Image-attention keys and values
-are reused across denoising steps, independently for each guidance branch.
+Build with `--features vulkan` and pass `--vulkan` to run tiled attention and
+large denoiser projections on a Vulkan device. Projections use F32 checkpoint
+weights, reuse bounded device buffers, and fall back to CPU when they don't fit.
+The embedding, decoder, and remaining tensor operations still use CPU.
+The library's Vulkan working-buffer limit excludes the driver and other apps.
+Image-attention keys and values are reused separately for each guidance branch.
 Mesh extraction samples a dense base grid, refines around sign changes, then
 uses marching tetrahedra. A feature that never crosses the base grid samples
 can still be missed. This is not the reference FlashVDM implementation.

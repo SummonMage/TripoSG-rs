@@ -5,10 +5,11 @@ edition = "2024"
 rust-version = "1.88"
 
 [features]
-vulkan = ["dep:bytemuck", "dep:pollster", "dep:wgpu"]
+vulkan = ["dep:ash", "dep:pollster", "dep:wgpu"]
 
 [dependencies]
-bytemuck = { version = "1.25", optional = true }
+ash = { version = "0.38", default-features = false, optional = true }
+bytemuck = "1.25"
 candle-core = { version = "0.9.2", default-features = false }
 candle-nn = { version = "0.9.2", default-features = false }
 half = "2.7"

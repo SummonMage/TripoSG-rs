@@ -7,6 +7,10 @@ use wgpu::util::DeviceExt;
 use crate::attention::{Attention, AttentionShape};
 use crate::q4::{BLOCK_WIDTH, Matrix};
 
+#[path = "f32_projection.rs"]
+mod f32_projection;
+pub(crate) use f32_projection::Projections;
+
 // Match the output tile of project_tiled in q4.wgsl.
 const Q4_TILE_COLS: usize = 32;
 const Q4_TILE_ROWS: usize = 16;
@@ -46,6 +50,7 @@ pub struct Vulkan {
     q4: wgpu::ComputePipeline,
     q4_tiled: wgpu::ComputePipeline,
     attention: Attention,
+    local_heap_bytes: u64,
 }
 
 impl Vulkan {
@@ -65,6 +70,22 @@ impl Vulkan {
         if !allow_software && info.device_type == wgpu::DeviceType::Cpu {
             return Err(io::Error::other("selected adapter is software Vulkan"));
         }
+        // The borrowed HAL adapter keeps the Vulkan instance and physical device alive.
+        let local_heap_bytes = unsafe {
+            adapter.as_hal::<wgpu::hal::api::Vulkan>().map(|adapter| {
+                let memory = adapter
+                    .shared_instance()
+                    .raw_instance()
+                    .get_physical_device_memory_properties(adapter.raw_physical_device());
+                memory.memory_heaps[..memory.memory_heap_count as usize]
+                    .iter()
+                    .filter(|heap| heap.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL))
+                    .map(|heap| heap.size)
+                    .max()
+                    .unwrap_or(0)
+            })
+        }
+        .unwrap_or(0);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("TRELLIS.2 Vulkan"),
             ..Default::default()
@@ -98,6 +119,7 @@ impl Vulkan {
             q4,
             q4_tiled,
             attention,
+            local_heap_bytes,
         })
     }
 

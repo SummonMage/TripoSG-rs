@@ -1,9 +1,15 @@
 use std::{
-    collections::HashMap, error::Error, fs::File, io::Read, ops::ControlFlow,
-    os::unix::fs::FileExt, path::Path, time::Instant,
+    cell::RefCell,
+    collections::HashMap,
+    error::Error,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    ops::ControlFlow,
+    path::Path,
+    time::Instant,
 };
 
-use candle_core::{DType, Device, Tensor};
+use candle_core::{Device, Tensor};
 use candle_nn::{Conv2d, Conv2dConfig, Linear, Module, ops};
 use image::{GenericImageView, RgbaImage, imageops};
 
@@ -88,7 +94,7 @@ struct TensorInfo {
 }
 
 struct Weights {
-    file: File,
+    file: RefCell<File>,
     base: u64,
     len: u64,
     tensors: HashMap<String, TensorInfo>,
@@ -114,7 +120,7 @@ impl Weights {
             .map(|(name, info)| Ok((name, serde_json::from_value(info)?)))
             .collect::<serde_json::Result<_>>()?;
         Ok(Self {
-            file,
+            file: RefCell::new(file),
             base: size + 8,
             len,
             tensors,
@@ -138,14 +144,15 @@ impl Weights {
         {
             return Err(format!("invalid F32 tensor {name}").into());
         }
-        let mut data = vec![0; usize::try_from(end - start)?];
-        self.file.read_exact_at(&mut data, self.base + start)?;
-        Ok(Tensor::from_raw_buffer(
-            &data,
-            DType::F32,
-            &info.shape,
-            CPU,
-        )?)
+        let mut data = vec![0.0f32; usize::try_from((end - start) / 4)?];
+        let mut file = self.file.borrow_mut();
+        file.seek(SeekFrom::Start(self.base + start))?;
+        file.read_exact(bytemuck::cast_slice_mut(&mut data))?;
+        #[cfg(target_endian = "big")]
+        for value in &mut data {
+            *value = f32::from_bits(u32::from_le(value.to_bits()));
+        }
+        Ok(Tensor::from_vec(data, info.shape.as_slice(), CPU)?)
     }
 
     fn linear(&self, name: &str) -> Result<Linear> {
@@ -234,8 +241,15 @@ impl Attention {
                     .into());
                 }
             }
-            let flat = |x: &Tensor| x.flatten_all()?.to_vec1::<f32>();
-            let out = gpu.attention(shape, &flat(&q)?, &flat(&k)?, &flat(&v)?)?;
+            let (qs, ql) = q.storage_and_layout();
+            let (ks, kl) = k.storage_and_layout();
+            let (vs, vl) = v.storage_and_layout();
+            let out = gpu.attention(
+                shape,
+                f32_slice(&qs, ql)?,
+                f32_slice(&ks, kl)?,
+                f32_slice(&vs, vl)?,
+            )?;
             return Ok(Tensor::from_vec(out, (heads, nq, d), CPU)?
                 .transpose(0, 1)?
                 .reshape((nq, width))?);
@@ -374,8 +388,17 @@ struct ProjectedAttention {
 // the concatenated projection outputs, not within each projection.
 fn unpack_heads<const N: usize>(parts: [&Tensor; N], heads: usize) -> Result<[Tensor; N]> {
     let (rows, width) = parts[0].dims2()?;
+    unpack_head_tensor(Tensor::cat(&parts, 1)?, rows, width, heads)
+}
+
+fn unpack_head_tensor<const N: usize>(
+    packed: Tensor,
+    rows: usize,
+    width: usize,
+    heads: usize,
+) -> Result<[Tensor; N]> {
     let dim = width / heads;
-    let packed = Tensor::cat(&parts, 1)?.reshape((rows, heads, N, dim))?;
+    let packed = packed.reshape((rows, heads, N, dim))?;
     let unpack = |i| -> Result<Tensor> {
         Ok(packed
             .narrow(2, i, 1)?
@@ -457,8 +480,230 @@ fn ffn(w: &Weights, p: &str, x: &Tensor) -> Result<Tensor> {
 
 type ImageKv = [Option<(Tensor, Tensor)>; 21];
 
+struct FlowWeights<'a> {
+    weights: &'a Weights,
+    small: RefCell<HashMap<String, Tensor>>,
+    #[cfg(feature = "vulkan")]
+    projections: RefCell<Option<crate::gpu::Projections<'a>>>,
+}
+
+impl<'a> FlowWeights<'a> {
+    fn new(weights: &'a Weights, _attention: &'a Attention) -> Self {
+        #[cfg(feature = "vulkan")]
+        let projections =
+            _attention.gpu.as_ref().and_then(|gpu| {
+                match crate::gpu::Projections::new(gpu, _attention.vram_limit_bytes) {
+                    Ok(projections) => projections,
+                    Err(error) => {
+                        eprintln!("Vulkan flow projections unavailable: {error}");
+                        None
+                    }
+                }
+            });
+        Self {
+            weights,
+            small: RefCell::new(HashMap::new()),
+            #[cfg(feature = "vulkan")]
+            projections: RefCell::new(projections),
+        }
+    }
+
+    fn get(&self, name: &str) -> Result<Tensor> {
+        if let Some(tensor) = self.small.borrow().get(name) {
+            return Ok(tensor.clone());
+        }
+        let tensor = self.weights.get(name)?;
+        if tensor.elem_count() <= 2048 {
+            self.small
+                .borrow_mut()
+                .insert(name.to_owned(), tensor.clone());
+        }
+        Ok(tensor)
+    }
+
+    fn norm(&self, name: &str, x: &Tensor, eps: f32) -> Result<Tensor> {
+        let weight = self.get(&format!("{name}.weight"))?;
+        let bias = self.get(&format!("{name}.bias"))?;
+        Ok(ops::layer_norm(&x.contiguous()?, &weight, &bias, eps)?)
+    }
+
+    fn bias(&self, name: &str) -> Result<Option<Tensor>> {
+        let bias = format!("{name}.bias");
+        if self.weights.tensors.contains_key(&bias) {
+            Ok(Some(self.get(&bias)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn project(&self, name: &str, x: &Tensor) -> Result<Tensor> {
+        let weight = format!("{name}.weight");
+        #[cfg(feature = "vulkan")]
+        {
+            let (rows, inner) = x.dims2()?;
+            let shape = &self
+                .weights
+                .tensors
+                .get(&weight)
+                .ok_or("missing flow projection")?
+                .shape;
+            let &[cols, weight_inner] = shape.as_slice() else {
+                return Err("invalid flow projection shape".into());
+            };
+            if weight_inner != inner {
+                return Err("flow projection width mismatch".into());
+            }
+            let mut cache = self.projections.borrow_mut();
+            if rows >= 64
+                && cols >= 512
+                && inner >= 512
+                && let Some(gpu) = cache
+                    .as_mut()
+                    .filter(|gpu| gpu.fits(name, rows, cols, inner))
+            {
+                let matrix = if gpu.contains(name) {
+                    None
+                } else {
+                    Some(self.weights.get(&weight)?)
+                };
+                let x = x.contiguous()?;
+                let (storage, layout) = x.storage_and_layout();
+                let input = f32_slice(&storage, layout)?;
+                let result = if let Some(matrix) = matrix.as_ref() {
+                    let (storage, layout) = matrix.storage_and_layout();
+                    gpu.project(
+                        name,
+                        input,
+                        Some(f32_slice(&storage, layout)?),
+                        rows,
+                        cols,
+                        inner,
+                    )
+                } else {
+                    gpu.project(name, input, None, rows, cols, inner)
+                };
+                match result {
+                    Ok(output) => {
+                        let output = Tensor::from_vec(output, (rows, cols), CPU)?;
+                        return match self.bias(name)? {
+                            Some(bias) => Ok(output.broadcast_add(&bias)?),
+                            None => Ok(output),
+                        };
+                    }
+                    Err(error) => {
+                        eprintln!("Vulkan flow projection failed; continuing on CPU: {error}");
+                        *cache = None;
+                    }
+                }
+            }
+        }
+        Ok(Linear::new(self.weights.get(&weight)?, self.bias(name)?).forward(x)?)
+    }
+
+    fn self_qkv(&self, name: &str, x: &Tensor, heads: usize) -> Result<[Tensor; 3]> {
+        let names = ["to_q", "to_k", "to_v"].map(|part| format!("{name}.{part}"));
+        #[cfg(feature = "vulkan")]
+        {
+            let (rows, inner) = x.dims2()?;
+            let width = self
+                .weights
+                .tensors
+                .get(&format!("{}.weight", names[0]))
+                .and_then(|weight| weight.shape.first().copied())
+                .unwrap_or(0);
+            let shapes_match = names.iter().all(|name| {
+                self.weights
+                    .tensors
+                    .get(&format!("{name}.weight"))
+                    .is_some_and(|meta| meta.shape == [width, inner])
+            });
+            let mut cache = self.projections.borrow_mut();
+            if rows >= 64
+                && width >= 512
+                && inner >= 512
+                && shapes_match
+                && let Some(gpu) = cache
+                    .as_mut()
+                    .filter(|gpu| gpu.fits(name, rows, 3 * width, inner))
+            {
+                let matrix = if gpu.contains(name) {
+                    None
+                } else {
+                    let matrices = names
+                        .iter()
+                        .map(|name| self.weights.get(&format!("{name}.weight")))
+                        .collect::<Result<Vec<_>>>()?;
+                    Some(Tensor::cat(&matrices, 0)?)
+                };
+                let x = x.contiguous()?;
+                let (xs, xl) = x.storage_and_layout();
+                let input = f32_slice(&xs, xl)?;
+                let result = if let Some(matrix) = matrix.as_ref() {
+                    let (ws, wl) = matrix.storage_and_layout();
+                    gpu.project(
+                        name,
+                        input,
+                        Some(f32_slice(&ws, wl)?),
+                        rows,
+                        3 * width,
+                        inner,
+                    )
+                } else {
+                    gpu.project(name, input, None, rows, 3 * width, inner)
+                };
+                match result {
+                    Ok(output) => {
+                        let mut output = Tensor::from_vec(output, (rows, 3 * width), CPU)?;
+                        let bias = names
+                            .iter()
+                            .map(|name| self.bias(name))
+                            .collect::<Result<Vec<_>>>()?;
+                        if bias.iter().any(Option::is_some) {
+                            let bias = bias
+                                .into_iter()
+                                .map(|bias| match bias {
+                                    Some(bias) => Ok(bias),
+                                    None => Ok(Tensor::zeros(width, candle_core::DType::F32, CPU)?),
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            output = output.broadcast_add(&Tensor::cat(&bias, 0)?)?;
+                        }
+                        return unpack_head_tensor(output, rows, width, heads);
+                    }
+                    Err(error) => {
+                        eprintln!("Vulkan flow projection failed; continuing on CPU: {error}");
+                        *cache = None;
+                    }
+                }
+            }
+        }
+        unpack_heads(
+            [
+                self.project(&names[0], x)?,
+                self.project(&names[1], x)?,
+                self.project(&names[2], x)?,
+            ]
+            .each_ref(),
+            heads,
+        )
+    }
+}
+
+#[cfg(feature = "vulkan")]
+fn f32_slice<'a>(
+    storage: &'a candle_core::Storage,
+    layout: &candle_core::Layout,
+) -> Result<&'a [f32]> {
+    match (storage, layout.contiguous_offsets()) {
+        (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)), Some((start, end))) => {
+            Ok(&data[start..end])
+        }
+        _ => Err("expected contiguous CPU F32 projection data".into()),
+    }
+}
+
 fn flow(
-    w: &Weights,
+    w: &FlowWeights<'_>,
     a: &Attention,
     z: &Tensor,
     image: &Tensor,
@@ -487,8 +732,11 @@ fn flow(
             )?;
         }
         let h = w.norm(&format!("{p}.norm1"), &x, EPS)?;
-        let sa = ProjectedAttention::load(w, &format!("{p}.attn1"), 16, true)?;
-        x = (x + sa.self_attention(a, &h)?)?;
+        let sa = format!("{p}.attn1");
+        let [q, k, v] = w.self_qkv(&sa, &h, 16)?;
+        let q = head_rms(q, &w.get(&format!("{sa}.norm_q.weight"))?, 16)?;
+        let k = head_rms(k, &w.get(&format!("{sa}.norm_k.weight"))?, 16)?;
+        x = (x + w.project(&format!("{sa}.to_out.0"), &a.run(q, &k, &v, 16)?)?)?;
         let h = w.norm(&format!("{p}.norm2"), &x, EPS)?;
         let cross = format!("{p}.attn2");
         // The image and this block's weights do not change across steps.
@@ -510,7 +758,9 @@ fn flow(
             16,
         )?;
         x = (x + w.project(&format!("{cross}.to_out.0"), &a.run(q, k, v, 16)?)?)?;
-        x = ffn(w, &p, &x)?;
+        let h = w.norm(&format!("{p}.norm3"), &x, EPS)?;
+        let h = w.project(&format!("{p}.ff.net.0.proj"), &h)?.gelu_erf()?;
+        x = (x + w.project(&format!("{p}.ff.net.2"), &h)?)?;
         if i < 10 {
             skip.push(x.clone());
         }
@@ -687,6 +937,7 @@ pub fn generate_with_progress_and_vram_limit(
     let mut z = Tensor::from_vec(rng.latent(options.tokens * 64), (options.tokens, 64), CPU)?;
     {
         let w = Weights::open(root, "transformer/diffusion_pytorch_model.safetensors")?;
+        let w = FlowWeights::new(&w, &a);
         let zero = image.zeros_like()?;
         let mut conditioned_kv = ImageKv::default();
         let mut null_kv = ImageKv::default();
@@ -860,6 +1111,7 @@ mod tests {
         save("latent.f32", &z)?;
         let model = Weights::open(&root, "transformer/diffusion_pytorch_model.safetensors")?;
         let mut kv = ImageKv::default();
+        let model = FlowWeights::new(&model, &a);
         let pred = flow(&model, &a, &z, &image, 1000., &mut kv)?;
         let reused = flow(&model, &a, &z, &image, 1000., &mut kv)?;
         assert_eq!(
