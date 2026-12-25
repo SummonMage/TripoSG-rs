@@ -104,6 +104,10 @@ pub fn write_glb(path: impl AsRef<Path>, mesh: &Mesh) -> io::Result<()> {
     out.flush()
 }
 
+pub fn write_glb_to(out: &mut impl Write, mesh: &Mesh) -> io::Result<()> {
+    GlbLayout::new(mesh)?.write(out, mesh)
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -200,13 +204,19 @@ impl GlbLayout {
         out.write_all(&self.bin_len.to_le_bytes())?;
         out.write_all(b"BIN\0")?;
         // TripoSG already decodes in Y-up coordinates, as required by glTF.
-        for &vertex in &mesh.vertices {
-            for value in vertex {
+        #[cfg(target_endian = "little")]
+        {
+            out.write_all(bytemuck::cast_slice(&mesh.vertices))?;
+            out.write_all(bytemuck::cast_slice(&mesh.triangles))?;
+        }
+        #[cfg(target_endian = "big")]
+        {
+            for &value in mesh.vertices.iter().flatten() {
                 out.write_all(&value.to_le_bytes())?;
             }
-        }
-        for &index in mesh.triangles.iter().flatten() {
-            out.write_all(&index.to_le_bytes())?;
+            for &index in mesh.triangles.iter().flatten() {
+                out.write_all(&index.to_le_bytes())?;
+            }
         }
         Ok(())
     }

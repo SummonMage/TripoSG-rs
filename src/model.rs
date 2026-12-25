@@ -15,6 +15,10 @@ use image::{GenericImageView, RgbaImage, imageops};
 
 use crate::{mesh::Mesh, noise::Noise, surface};
 
+#[cfg(feature = "vulkan")]
+#[path = "resident.rs"]
+mod resident;
+
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const CPU: &Device = &Device::Cpu;
 const EPS: f32 = 1e-5;
@@ -68,11 +72,25 @@ pub enum Stage {
     Extracting,
 }
 
+pub use crate::surface::ExtractionStats;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Progress {
     pub stage: Stage,
     pub completed: usize,
     pub total: Option<usize>,
+    pub extraction: Option<ExtractionStats>,
+}
+
+impl Progress {
+    fn extracting(percent: usize, stats: ExtractionStats) -> Self {
+        Self {
+            stage: Stage::Extracting,
+            completed: percent,
+            total: Some(100),
+            extraction: Some(stats),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -127,7 +145,7 @@ impl Weights {
         })
     }
 
-    fn get(&self, name: &str) -> Result<Tensor> {
+    fn f32_info(&self, name: &str) -> Result<&TensorInfo> {
         let info = self
             .tensors
             .get(name)
@@ -144,15 +162,36 @@ impl Weights {
         {
             return Err(format!("invalid F32 tensor {name}").into());
         }
-        let mut data = vec![0.0f32; usize::try_from((end - start) / 4)?];
+        Ok(info)
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn f32_shape(&self, name: &str) -> Result<&[usize]> {
+        Ok(&self.f32_info(name)?.shape)
+    }
+
+    /// Read exact little-endian F32 checkpoint bytes into caller-owned staging memory.
+    fn read_f32_bytes(&self, name: &str, dest: &mut [u8]) -> Result<&[usize]> {
+        let info = self.f32_info(name)?;
+        let [start, end] = info.data_offsets;
+        if dest.len() as u64 != end - start {
+            return Err(format!("incorrect destination size for F32 tensor {name}").into());
+        }
         let mut file = self.file.borrow_mut();
         file.seek(SeekFrom::Start(self.base + start))?;
-        file.read_exact(bytemuck::cast_slice_mut(&mut data))?;
+        file.read_exact(dest)?;
+        Ok(&info.shape)
+    }
+
+    fn get(&self, name: &str) -> Result<Tensor> {
+        let [start, end] = self.f32_info(name)?.data_offsets;
+        let mut data = vec![0.0f32; usize::try_from((end - start) / 4)?];
+        let shape = self.read_f32_bytes(name, bytemuck::cast_slice_mut(&mut data))?;
         #[cfg(target_endian = "big")]
         for value in &mut data {
             *value = f32::from_bits(u32::from_le(value.to_bits()));
         }
-        Ok(Tensor::from_vec(data, info.shape.as_slice(), CPU)?)
+        Ok(Tensor::from_vec(data, shape, CPU)?)
     }
 
     fn linear(&self, name: &str) -> Result<Linear> {
@@ -192,10 +231,19 @@ struct Attention {
 impl Attention {
     #[cfg(test)]
     fn open(vulkan: bool) -> Result<Self> {
-        Self::open_with_limit(vulkan, None)
+        Self::open_with_limit(
+            vulkan,
+            None,
+            #[cfg(feature = "vulkan")]
+            None,
+        )
     }
 
-    fn open_with_limit(vulkan: bool, vram_limit_bytes: Option<u64>) -> Result<Self> {
+    fn open_with_limit(
+        vulkan: bool,
+        vram_limit_bytes: Option<u64>,
+        #[cfg(feature = "vulkan")] adapter: Option<&wgpu::AdapterInfo>,
+    ) -> Result<Self> {
         if !vulkan && vram_limit_bytes.is_some() {
             return Err("a Vulkan buffer budget requires Vulkan inference".into());
         }
@@ -206,7 +254,7 @@ impl Attention {
         Ok(Self {
             #[cfg(feature = "vulkan")]
             gpu: if vulkan {
-                Some(crate::gpu::Vulkan::open(None, false)?)
+                Some(open_vulkan(adapter)?)
             } else {
                 None
             },
@@ -268,6 +316,33 @@ impl Attention {
         }
         Ok(Tensor::cat(&out, 0)?)
     }
+}
+
+#[cfg(feature = "vulkan")]
+fn open_vulkan(adapter: Option<&wgpu::AdapterInfo>) -> Result<crate::gpu::Vulkan> {
+    let Some(adapter) = adapter else {
+        return Ok(crate::gpu::Vulkan::open_with_cooperative_matrix(
+            None, false, true,
+        )?);
+    };
+    let adapters = crate::gpu::enumerate();
+    let mut matches = adapters
+        .iter()
+        .enumerate()
+        .filter(|(_, info)| *info == adapter);
+    let (index, _) = matches
+        .next()
+        .ok_or_else(|| format!("selected Vulkan adapter not found: {}", adapter.name))?;
+    // Multiple ICD manifests can expose the same physical GPU. When a
+    // PCI address is available, matching records refer to the same GPU.
+    if adapter.device_pci_bus_id.is_empty() && matches.next().is_some() {
+        return Err(format!("selected Vulkan adapter is ambiguous: {}", adapter.name).into());
+    }
+    let gpu = crate::gpu::Vulkan::open_with_cooperative_matrix(Some(index), false, true)?;
+    if gpu.info() != adapter {
+        return Err(format!("selected Vulkan adapter changed: {}", adapter.name).into());
+    }
+    Ok(gpu)
 }
 
 fn pixels(rgba: &RgbaImage) -> Result<Tensor> {
@@ -484,22 +559,21 @@ struct FlowWeights<'a> {
     weights: &'a Weights,
     small: RefCell<HashMap<String, Tensor>>,
     #[cfg(feature = "vulkan")]
-    projections: RefCell<Option<crate::gpu::Projections<'a>>>,
+    projections: RefCell<Option<crate::f32_projection::Projections<'a>>>,
 }
 
 impl<'a> FlowWeights<'a> {
     fn new(weights: &'a Weights, _attention: &'a Attention) -> Self {
         #[cfg(feature = "vulkan")]
-        let projections =
-            _attention.gpu.as_ref().and_then(|gpu| {
-                match crate::gpu::Projections::new(gpu, _attention.vram_limit_bytes) {
-                    Ok(projections) => projections,
-                    Err(error) => {
-                        eprintln!("Vulkan flow projections unavailable: {error}");
-                        None
-                    }
+        let projections = _attention.gpu.as_ref().and_then(|gpu| {
+            match crate::f32_projection::Projections::new(gpu, _attention.vram_limit_bytes) {
+                Ok(projections) => projections,
+                Err(error) => {
+                    eprintln!("Vulkan flow projections unavailable: {error}");
+                    None
                 }
-            });
+            }
+        });
         Self {
             weights,
             small: RefCell::new(HashMap::new()),
@@ -828,18 +902,11 @@ impl Decoder {
     }
 
     fn eval(&self, a: &Attention, points: &[[f32; 3]]) -> Result<Vec<f32>> {
-        let mut data = Vec::with_capacity(points.len() * 51);
-        for &p in points {
-            data.extend(p);
-            for trig in [f32::sin, f32::cos] {
-                for coord in p {
-                    data.extend((0..8).map(|i| trig(coord * ((1 << i) as f32))));
-                }
-            }
-        }
-        let mut x = self
-            .input
-            .forward(&Tensor::from_vec(data, (points.len(), 51), CPU)?)?;
+        let mut x = self.input.forward(&Tensor::from_vec(
+            query_features(points),
+            (points.len(), 51),
+            CPU,
+        )?)?;
         let b = &self.block;
         let h = ops::layer_norm(&x, &b.norm2.0, &b.norm2.1, EPS)?;
         x = (x + b.attn.query(a, &h, &b.kv)?)?;
@@ -848,6 +915,19 @@ impl Decoder {
         let x = ops::layer_norm(&x, &self.norm.0, &self.norm.1, EPS)?;
         Ok(self.output.forward(&x)?.neg()?.flatten_all()?.to_vec1()?)
     }
+}
+
+fn query_features(points: &[[f32; 3]]) -> Vec<f32> {
+    let mut data = Vec::with_capacity(points.len() * 51);
+    for &p in points {
+        data.extend(p);
+        for trig in [f32::sin, f32::cos] {
+            for coord in p {
+                data.extend((0..8).map(|i| trig(coord * ((1 << i) as f32))));
+            }
+        }
+    }
+    data
 }
 
 fn valid_resolution(resolution: usize) -> bool {
@@ -873,6 +953,7 @@ pub fn generate(root: &Path, input: &Path, options: Options) -> Result<Mesh> {
                 stage: Stage::Denoising,
                 completed,
                 total: Some(total),
+                ..
             } if completed != 0 => {
                 eprintln!("flow {completed}/{total} ({elapsed:.1}s)");
             }
@@ -900,31 +981,82 @@ pub fn generate_with_progress(
     generate_with_progress_and_vram_limit(root, input, options, None, progress)
 }
 
-/// Like [`generate_with_progress`], with a limit on explicitly allocated Vulkan
-/// inference buffers per dispatch. This is not a limit on driver overhead or on
-/// other GPU processes.
+/// Like [`generate_with_progress`], with a limit on explicitly allocated resident
+/// denoiser buffers and on attention buffers per dispatch. This is not a limit
+/// on driver overhead or on other GPU processes.
 pub fn generate_with_progress_and_vram_limit(
     root: &Path,
     input: &RgbaImage,
     options: Options,
     vram_limit_bytes: Option<u64>,
+    progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<Mesh> {
+    generate_impl(
+        root,
+        input,
+        options,
+        vram_limit_bytes,
+        #[cfg(feature = "vulkan")]
+        None,
+        progress,
+    )
+}
+
+/// Generate using a new Vulkan device on the selected adapter. Only adapter
+/// metadata is needed; the caller may drop its original device first. This
+/// enables Vulkan regardless of `options.vulkan` and does not select another
+/// adapter or use CPU denoising if Vulkan denoising fails.
+#[cfg(feature = "vulkan")]
+pub fn generate_with_progress_on_adapter(
+    root: &Path,
+    input: &RgbaImage,
+    mut options: Options,
+    adapter: &wgpu::AdapterInfo,
+    vram_limit_bytes: Option<u64>,
+    progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<Mesh> {
+    options.vulkan = true;
+    generate_impl(
+        root,
+        input,
+        options,
+        vram_limit_bytes,
+        Some(adapter),
+        progress,
+    )
+}
+
+fn generate_impl(
+    root: &Path,
+    input: &RgbaImage,
+    options: Options,
+    vram_limit_bytes: Option<u64>,
+    #[cfg(feature = "vulkan")] adapter: Option<&wgpu::AdapterInfo>,
     mut progress: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<Mesh> {
     options.validate()?;
-    let mut emit = |stage, completed, total| -> Result<()> {
-        if progress(Progress {
-            stage,
-            completed,
-            total,
-        })
-        .is_break()
-        {
+    let mut report = |update| -> Result<()> {
+        if progress(update).is_break() {
             return Err(Cancelled.into());
         }
         Ok(())
     };
-    emit(Stage::Preparing, 0, None)?;
-    let a = Attention::open_with_limit(options.vulkan, vram_limit_bytes)?;
+    let mut emit = |stage, completed, total| {
+        report(Progress {
+            stage,
+            completed,
+            total,
+            extraction: None,
+        })
+    };
+    emit(Stage::Preparing, 0, Some(1))?;
+    let a = Attention::open_with_limit(
+        options.vulkan,
+        vram_limit_bytes,
+        #[cfg(feature = "vulkan")]
+        adapter,
+    )?;
+    emit(Stage::Preparing, 1, Some(1))?;
     emit(Stage::Encoding, 0, Some(24))?;
     let image = encode(
         &Weights::open(root, "image_encoder_dinov2/model.safetensors")?,
@@ -934,53 +1066,68 @@ pub fn generate_with_progress_and_vram_limit(
     )?;
     emit(Stage::Denoising, 0, Some(options.steps))?;
     let mut rng = Noise::new(options.seed);
-    let mut z = Tensor::from_vec(rng.latent(options.tokens * 64), (options.tokens, 64), CPU)?;
-    {
+    let z = Tensor::from_vec(rng.latent(options.tokens * 64), (options.tokens, 64), CPU)?;
+    let z = {
         let w = Weights::open(root, "transformer/diffusion_pytorch_model.safetensors")?;
-        let w = FlowWeights::new(&w, &a);
-        let zero = image.zeros_like()?;
-        let mut conditioned_kv = ImageKv::default();
-        let mut null_kv = ImageKv::default();
-        for i in 0..options.steps {
-            let pred = flow(
-                &w,
-                &a,
-                &z,
-                &image,
-                1000. * (1. - i as f64 / options.steps as f64),
-                &mut conditioned_kv,
-            )?;
-            let pred = if options.guidance == 1. {
-                pred
-            } else {
-                let uncond = flow(
-                    &w,
-                    &a,
-                    &z,
-                    &zero,
-                    1000. * (1. - i as f64 / options.steps as f64),
-                    &mut null_kv,
-                )?;
-                (&uncond + ((pred - &uncond)? * options.guidance)?)?
-            };
-            z = (z + (pred / options.steps as f64)?)?;
-            emit(Stage::Denoising, i + 1, Some(options.steps))?;
+        let progress = |n| emit(Stage::Denoising, n, Some(options.steps));
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = a.gpu.as_ref() {
+            resident::denoise(gpu, &w, &image, &z, options, vram_limit_bytes, progress)?
+        } else {
+            denoise_cpu(&w, &a, &image, z, options, progress)?
         }
-    }
+        #[cfg(not(feature = "vulkan"))]
+        denoise_cpu(&w, &a, &image, z, options, progress)?
+    };
     emit(Stage::Decoding, 0, Some(17))?;
     let w = Weights::open(root, "vae/diffusion_pytorch_model.safetensors")?;
+    #[cfg(feature = "vulkan")]
+    if let Some(gpu) = a.gpu.as_ref() {
+        let mut decoder = resident::MeshDecoder::load(gpu, &w, &z, vram_limit_bytes, |n| {
+            emit(Stage::Decoding, n, Some(17))
+        })?;
+        return surface::extract_progress(
+            options.resolution,
+            decoder.tile_batch(),
+            |points| decoder.eval(points),
+            |percent, stats| report(Progress::extracting(percent, stats)),
+        );
+    }
     let decoder = Decoder::load(&w, &a, &z, |n| emit(Stage::Decoding, n, Some(17)))?;
     drop(w);
-    emit(Stage::Extracting, 0, None)?;
-    let mut batches = 0;
-    let mesh = surface::extract(options.resolution, |points| {
-        let values = decoder.eval(&a, points)?;
-        batches += 1;
-        emit(Stage::Extracting, batches, None)?;
-        Ok(values)
-    })?;
-    emit(Stage::Extracting, batches, Some(batches))?;
-    Ok(mesh)
+    surface::extract_progress(
+        options.resolution,
+        surface::BATCH,
+        |points| decoder.eval(&a, points),
+        |percent, stats| report(Progress::extracting(percent, stats)),
+    )
+}
+
+fn denoise_cpu(
+    weights: &Weights,
+    a: &Attention,
+    image: &Tensor,
+    mut z: Tensor,
+    options: Options,
+    mut progress: impl FnMut(usize) -> Result<()>,
+) -> Result<Tensor> {
+    let w = FlowWeights::new(weights, a);
+    let zero = image.zeros_like()?;
+    let mut conditioned_kv = ImageKv::default();
+    let mut null_kv = ImageKv::default();
+    for i in 0..options.steps {
+        let timestep = 1000. * (1. - i as f64 / options.steps as f64);
+        let pred = flow(&w, a, &z, image, timestep, &mut conditioned_kv)?;
+        let pred = if options.guidance == 1. {
+            pred
+        } else {
+            let uncond = flow(&w, a, &z, &zero, timestep, &mut null_kv)?;
+            (&uncond + ((pred - &uncond)? * options.guidance)?)?
+        };
+        z = (z + (pred / options.steps as f64)?)?;
+        progress(i + 1)?;
+    }
+    Ok(z)
 }
 
 #[cfg(test)]
@@ -1028,9 +1175,209 @@ mod tests {
             [Progress {
                 stage: Stage::Preparing,
                 completed: 0,
-                total: None
+                total: Some(1),
+                extraction: None,
             }]
         );
+    }
+
+    /// Set TRIPOSG_RESIDENT_MODELS to the official checkpoint directory to
+    /// run the one-step CPU/GPU comparison using the default budget and an
+    /// explicit 2 GiB budget. Set TRIPOSG_RESIDENT_BENCH_STEPS to a positive
+    /// step count to also time a full-token GPU denoise (no VAE or mesh
+    /// extraction). Requires a hardware Vulkan device.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn resident_denoiser_actual_model() -> Result<()> {
+        use std::time::Instant;
+
+        let Some(root) = std::env::var_os("TRIPOSG_RESIDENT_MODELS") else {
+            eprintln!("Skipping resident checkpoint test: set TRIPOSG_RESIDENT_MODELS");
+            return Ok(());
+        };
+        let w = Weights::open(
+            Path::new(&root),
+            "transformer/diffusion_pytorch_model.safetensors",
+        )?;
+        let adapter = crate::gpu::enumerate()
+            .into_iter()
+            .find(|info| info.device_type != wgpu::DeviceType::Cpu)
+            .ok_or("resident checkpoint test requires a hardware Vulkan device")?;
+        let gpu = open_vulkan(Some(&adapter))?;
+        let a = Attention::open(false)?;
+        let inputs = |image_rows, tokens| -> Result<(Tensor, Tensor)> {
+            let mut rng = Noise::new(8);
+            let image = Tensor::from_vec(rng.latent(image_rows * 1024), (image_rows, 1024), CPU)?;
+            let z = Tensor::from_vec(rng.latent(tokens * 64), (tokens, 64), CPU)?;
+            Ok((image, z))
+        };
+        let options = Options {
+            steps: 1,
+            tokens: 8,
+            vulkan: true,
+            ..Options::default()
+        };
+        let (image, z) = inputs(17, options.tokens)?;
+
+        let start = Instant::now();
+        let expected =
+            denoise_cpu(&w, &a, &image, z.clone(), options, |_| Ok(()))?.to_vec2::<f32>()?;
+        let cpu_elapsed = start.elapsed();
+        for (limit, label) in [(None, "default"), (Some(1 << 30), "1 GiB")] {
+            let start = Instant::now();
+            let mut checkpoints = Vec::new();
+            let actual = resident::denoise(&gpu, &w, &image, &z, options, limit, |n| {
+                checkpoints.push(n);
+                Ok(())
+            })?
+            .to_vec2::<f32>()?;
+            let gpu_elapsed = start.elapsed();
+            assert_eq!(checkpoints, [1]);
+            assert_eq!(actual.len(), expected.len());
+            let mut max_error = 0.0f32;
+            let mut squared_error = 0.0;
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert_eq!(actual.len(), expected.len());
+                for (&actual, &expected) in actual.iter().zip(expected) {
+                    assert!(actual.is_finite() && expected.is_finite());
+                    let error = (actual - expected).abs();
+                    max_error = max_error.max(error);
+                    squared_error += f64::from(error).powi(2);
+                }
+            }
+            let rms = (squared_error / z.elem_count() as f64).sqrt();
+            eprintln!(
+                "resident actual model on {} ({label} budget): CPU {cpu_elapsed:.2?}, \
+                 GPU {gpu_elapsed:.2?}, max abs {max_error:.6}, RMS {rms:.6}",
+                gpu.info().name
+            );
+            assert!(max_error < 0.02 && rms < 0.005, "{label} budget");
+        }
+
+        if let Some(steps) = std::env::var("TRIPOSG_RESIDENT_BENCH_STEPS")
+            .ok()
+            .map(|s| s.parse::<usize>())
+            .transpose()?
+        {
+            let options = Options {
+                steps,
+                vulkan: true,
+                ..Options::default()
+            };
+            options.validate()?;
+            let (image, z) = inputs(1370, options.tokens)?;
+            let start = Instant::now();
+            let budget = std::env::var("TRIPOSG_RESIDENT_BENCH_GIB")
+                .ok()
+                .map(|gib| gib.parse::<u64>().map(|gib| gib << 30))
+                .transpose()?;
+            let output = resident::denoise(&gpu, &w, &image, &z, options, budget, |_| Ok(()))?;
+            let elapsed = start.elapsed();
+            assert_eq!(output.dims(), z.dims());
+            assert!(
+                output
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+                    .iter()
+                    .all(|x| x.is_finite())
+            );
+            eprintln!(
+                "resident full-token benchmark: {} tokens, {steps} steps in {elapsed:.2?} \
+                 (includes preparation and final readback)",
+                options.tokens
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires the real VAE checkpoint and hardware Vulkan"]
+    fn resident_mesh_decoder_matches_cpu() -> Result<()> {
+        let root = std::env::var_os("TRIPOSG_RESIDENT_MODELS")
+            .ok_or("set TRIPOSG_RESIDENT_MODELS to the checkpoint directory")?;
+        let w = Weights::open(Path::new(&root), "vae/diffusion_pytorch_model.safetensors")?;
+        let adapter = crate::gpu::enumerate()
+            .into_iter()
+            .find(|info| info.device_type == wgpu::DeviceType::DiscreteGpu)
+            .ok_or("test requires a discrete Vulkan device")?;
+        let gpu = open_vulkan(Some(&adapter))?;
+        let cpu = Attention::open(false)?;
+        let latent = Tensor::from_vec(Noise::new(8).latent(33 * 64), (33, 64), CPU)?;
+        let cpu_decoder = Decoder::load(&w, &cpu, &latent, |_| Ok(()))?;
+        let mut completed = Vec::new();
+        let mut device = resident::MeshDecoder::load(&gpu, &w, &latent, Some(1 << 30), |layer| {
+            completed.push(layer);
+            Ok(())
+        })?;
+        assert_eq!(completed, (1..=17).collect::<Vec<_>>());
+        let points: Vec<_> = (0..129)
+            .map(|i| {
+                let x = i as f32 / 64. - 1.;
+                [x, (3. * x).sin(), (2. * x).cos()]
+            })
+            .collect();
+        for queries in [&points[..], &points[7..68], &points[0..1]] {
+            let expected = cpu_decoder.eval(&cpu, queries)?;
+            let actual = device.eval(queries)?;
+            assert_eq!(actual.len(), expected.len());
+            let max = actual.iter().zip(expected).fold(0_f32, |max, (a, b)| {
+                assert!(a.is_finite() && b.is_finite());
+                max.max((a - b).abs())
+            });
+            eprintln!(
+                "GPU mesh decoder, {} points: max abs {max:.6}",
+                queries.len()
+            );
+            assert!(max < 0.02);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires the real VAE checkpoint and hardware Vulkan"]
+    fn resident_mesh_decoder_large_batch_matches_small_batches() -> Result<()> {
+        let root = std::env::var_os("TRIPOSG_RESIDENT_MODELS")
+            .ok_or("set TRIPOSG_RESIDENT_MODELS to the checkpoint directory")?;
+        let w = Weights::open(Path::new(&root), "vae/diffusion_pytorch_model.safetensors")?;
+        let adapter = crate::gpu::enumerate()
+            .into_iter()
+            .find(|info| info.device_type == wgpu::DeviceType::DiscreteGpu)
+            .ok_or("test requires a discrete Vulkan device")?;
+        let gpu = open_vulkan(Some(&adapter))?;
+        let tokens = Options::default().tokens;
+        let latent = Tensor::from_vec(Noise::new(8).latent(tokens * 64), (tokens, 64), CPU)?;
+        let mut decoder =
+            resident::MeshDecoder::load(&gpu, &w, &latent, Some(16 << 30), |_| Ok(()))?;
+        let batch = decoder.tile_batch();
+        assert!(batch > surface::BATCH, "no headroom for large mesh batches");
+        let points: Vec<_> = (0..2 * batch)
+            .map(|i| {
+                let x = i as f32 / batch as f32 - 1.;
+                [x, (3. * x).sin(), (2. * x).cos()]
+            })
+            .collect();
+        decoder.eval(&points[..batch])?;
+        let mut measure = |size| -> Result<_> {
+            let start = std::time::Instant::now();
+            let mut values = Vec::with_capacity(points.len());
+            for queries in points.chunks(size) {
+                values.extend(decoder.eval(queries)?);
+            }
+            eprintln!(
+                "Vulkan mesh decoder: {size} points/batch, {:.0} points/s",
+                points.len() as f64 / start.elapsed().as_secs_f64()
+            );
+            Ok(values)
+        };
+        let small = measure(surface::BATCH)?;
+        let large = measure(batch)?;
+        assert_eq!(small.len(), large.len());
+        for (a, b) in small.iter().zip(large) {
+            assert!((a - b).abs() < 0.002, "mesh logits differ: {a} vs {b}");
+        }
+        Ok(())
     }
 
     #[test]

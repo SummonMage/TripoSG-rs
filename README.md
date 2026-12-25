@@ -6,6 +6,9 @@ or a hosted account. This is not integrated into Arcana yet.
 
 ## Run on Linux
 
+Cargo fetches a pinned revision of [MAGE-Inference-rs](https://github.com/SummonMage/MAGE-Inference-rs).
+CPU builds do not require Vulkan.
+
 Download `image_encoder_dinov2/model.safetensors`,
 `transformer/diffusion_pytorch_model.safetensors`, and
 `vae/diffusion_pytorch_model.safetensors` from the
@@ -31,12 +34,14 @@ denoised latents or adding texture.
 `--guidance 1` disables classifier-free
 guidance and runs one flow prediction per step rather than two.
 
-Build with `--features vulkan` and pass `--vulkan` to run tiled attention and
-large denoiser projections on a Vulkan device. Projections use F32 checkpoint
-weights, reuse bounded device buffers, and fall back to CPU when they don't fit.
-The embedding, decoder, and remaining tensor operations still use CPU.
-The library's Vulkan working-buffer limit excludes the driver and other apps.
-Image-attention keys and values are reused separately for each guidance branch.
+Build with `--features vulkan` and pass `--vulkan` to keep denoiser activations,
+attention, and scheduler updates on the GPU. The denoiser caches weights within
+its working-buffer limit and streams the rest per block, reusing them across both
+guidance branches. On compatible AMD RADV devices, projections use F16 matrix
+operands with F32 accumulation. Other devices use tiled F32; set
+`TRIPOSG_VULKAN_F32=1` to force tiled F32. The original F32 checkpoint is
+unchanged. The image encoder and decoder still use CPU. The Vulkan working-buffer
+limit excludes the driver and other apps.
 Mesh extraction samples a dense base grid, refines around sign changes, then
 uses marching tetrahedra. A feature that never crosses the base grid samples
 can still be missed. This is not the reference FlashVDM implementation.

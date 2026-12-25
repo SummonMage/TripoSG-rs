@@ -2,7 +2,7 @@ use std::{collections::HashMap, io, num::NonZeroU64, sync::mpsc};
 
 use wgpu::util::DeviceExt;
 
-use super::Vulkan;
+use crate::gpu::Vulkan;
 
 const MIB: u64 = 1024 * 1024;
 const TILE: usize = 64;
@@ -29,11 +29,11 @@ impl<'a> Projections<'a> {
         // Leave at least half the local heap to the driver and other processes, and
         // room for attention and transient staging within an explicit caller limit.
         let limit =
-            (gpu.local_heap_bytes / 2).min(limit.unwrap_or(u64::MAX).saturating_sub(512 * MIB));
+            (gpu.local_heap_bytes() / 2).min(limit.unwrap_or(u64::MAX).saturating_sub(512 * MIB));
         if limit < 64 * MIB {
             return Ok(None);
         }
-        let device = &gpu.device;
+        let device = gpu.device();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("TripoSG F32 projections"),
@@ -77,7 +77,7 @@ impl<'a> Projections<'a> {
     pub(crate) fn fits(&self, name: &str, rows: usize, cols: usize, inner: usize) -> bool {
         let (input, output) = self.capacities(rows, cols, inner);
         let weight = (cols * inner * 4) as u64;
-        let limits = self.gpu.device.limits();
+        let limits = self.gpu.device().limits();
         let max = limits
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size as u64);
@@ -102,7 +102,7 @@ impl<'a> Projections<'a> {
         inner: usize,
     ) -> io::Result<Vec<f32>> {
         let gpu = self.gpu;
-        let device = &gpu.device;
+        let device = gpu.device();
         let (input_capacity, output_capacity) = self.capacities(rows, cols, inner);
         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -152,9 +152,9 @@ impl<'a> Projections<'a> {
         let weight = &self.weights[name];
         let input_bytes = std::mem::size_of_val(input) as u64;
         let output_bytes = (rows * cols * 4) as u64;
-        gpu.queue
+        gpu.queue()
             .write_buffer(&scratch.input, 0, bytemuck::cast_slice(input));
-        gpu.queue.write_buffer(
+        gpu.queue().write_buffer(
             &scratch.shape,
             0,
             bytemuck::cast_slice(&[rows as u32, cols as u32, inner as u32]),
@@ -185,7 +185,7 @@ impl<'a> Projections<'a> {
             pass.dispatch_workgroups(cols.div_ceil(TILE) as u32, rows.div_ceil(TILE) as u32, 1);
         }
         encoder.copy_buffer_to_buffer(&scratch.output, 0, &scratch.readback, 0, Some(output_bytes));
-        let submission = gpu.queue.submit([encoder.finish()]);
+        let submission = gpu.queue().submit([encoder.finish()]);
         let validation = validation.pop();
         let oom = oom.pop();
         if let Some(err) = pollster::block_on(validation).or_else(|| pollster::block_on(oom)) {

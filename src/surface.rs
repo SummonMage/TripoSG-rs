@@ -1,8 +1,9 @@
-use std::{collections::HashMap, error::Error};
+use std::{cell::Cell, collections::HashMap, error::Error};
 
 use crate::mesh::Mesh;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+pub(crate) const BATCH: usize = 1024;
 
 fn point(i: usize, resolution: usize) -> [f32; 3] {
     let n = resolution + 1;
@@ -17,10 +18,10 @@ fn sample(
     mut store: impl FnMut(usize, f32),
 ) -> Result<()> {
     let mut ids = ids;
-    let mut batch_ids = Vec::with_capacity(1024);
-    let mut points = Vec::with_capacity(1024);
+    let mut batch_ids = Vec::with_capacity(BATCH);
+    let mut points = Vec::with_capacity(BATCH);
     loop {
-        batch_ids.extend(ids.by_ref().take(1024));
+        batch_ids.extend(ids.by_ref().take(BATCH));
         if batch_ids.is_empty() {
             return Ok(());
         }
@@ -50,6 +51,7 @@ fn refine(
     coarse: Vec<f32>,
     cells: usize,
     sdf: &mut impl FnMut(&[[f32; 3]]) -> Result<Vec<f32>>,
+    mut progress: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<Vec<f32>> {
     let c = cells + 1;
     let n = 2 * cells + 1;
@@ -96,13 +98,20 @@ fn refine(
             }
         }
     }
+    let total = query.iter().filter(|&&q| q).count();
+    let mut done = 0;
     sample(
         2 * cells,
         query
             .iter()
             .enumerate()
             .filter_map(|(i, &q)| q.then_some(i)),
-        sdf,
+        &mut |points: &[[f32; 3]]| {
+            let values = sdf(points)?;
+            done += points.len();
+            progress(done, total)?;
+            Ok(values)
+        },
         |i, v| fine[i] = v,
     )?;
     Ok(fine)
@@ -111,9 +120,60 @@ fn refine(
 const SPARSE_RESOLUTIONS: [usize; 3] = [1024, 1536, 2048];
 
 /// Sample a dense base and refine the surface before the tetrahedral split.
+#[cfg(test)]
 pub(crate) fn extract(
     resolution: usize,
+    sdf: impl FnMut(&[[f32; 3]]) -> Result<Vec<f32>>,
+) -> Result<Mesh> {
+    extract_progress(resolution, BATCH, sdf, |_, _| Ok(()))
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExtractionStats {
+    /// Decoder calls and points sampled so far, including the coarse grid.
+    pub batches: usize,
+    pub points: usize,
+    /// Tiles finished and total tiles, when using sparse tiled extraction.
+    pub tiles: Option<(usize, usize)>,
+}
+
+/// Adaptive refinement discovers its query count as it goes. Measure coarse
+/// samples first, then spatial work units; percentage is not a time estimate.
+pub(crate) fn extract_progress(
+    resolution: usize,
+    tile_batch: usize,
     mut sdf: impl FnMut(&[[f32; 3]]) -> Result<Vec<f32>>,
+    mut progress: impl FnMut(usize, ExtractionStats) -> Result<()>,
+) -> Result<Mesh> {
+    let batches = Cell::new(0);
+    let sampled = Cell::new(0);
+    extract_impl(
+        resolution,
+        tile_batch,
+        &mut |points| {
+            let values = sdf(points)?;
+            batches.set(batches.get() + 1);
+            sampled.set(sampled.get() + points.len());
+            Ok(values)
+        },
+        &mut |percent, tiles| {
+            progress(
+                percent,
+                ExtractionStats {
+                    batches: batches.get(),
+                    points: sampled.get(),
+                    tiles,
+                },
+            )
+        },
+    )
+}
+
+fn extract_impl(
+    resolution: usize,
+    tile_batch: usize,
+    sdf: &mut impl FnMut(&[[f32; 3]]) -> Result<Vec<f32>>,
+    progress: &mut impl FnMut(usize, Option<(usize, usize)>) -> Result<()>,
 ) -> Result<Mesh> {
     let mut cells = resolution;
     while cells > 64 && cells % 2 == 0 {
@@ -121,19 +181,40 @@ pub(crate) fn extract(
     }
     let count = (cells + 1).pow(3);
     let mut values = Vec::with_capacity(count);
-    sample(cells, 0..count, &mut sdf, |_, v| values.push(v))?;
+    progress(0, None)?;
+    let mut sampled = 0;
+    sample(
+        cells,
+        0..count,
+        &mut |points: &[[f32; 3]]| {
+            let values = sdf(points)?;
+            sampled += points.len();
+            progress(20 * sampled / count, None)?;
+            Ok(values)
+        },
+        |_, v| values.push(v),
+    )?;
     if SPARSE_RESOLUTIONS.contains(&resolution) {
-        return extract_tiled(resolution, cells, &values, &mut sdf);
+        return extract_tiled(resolution, cells, &values, tile_batch, sdf, progress);
     }
+    let coarse = cells;
+    let levels = (resolution / coarse).ilog2().max(1) as usize;
     while cells < resolution {
-        values = refine(values, cells, &mut sdf)?;
+        let level = (cells / coarse).ilog2() as usize;
+        let from = 20 + 65 * level / levels;
+        let to = 20 + 65 * (level + 1) / levels;
+        values = refine(values, cells, sdf, |done, total| {
+            progress(from + (to - from) * done / total.max(1), None)
+        })?;
         cells *= 2;
+        progress(to, None)?;
     }
 
     let grid = Grid::new(resolution);
     let mut mesh = empty_mesh();
     let mut edges = HashMap::new();
     for z in 0..resolution {
+        progress(85 + 15 * z / resolution, None)?;
         for y in 0..resolution {
             for x in 0..resolution {
                 let cube = grid.cube([x, y, z]);
@@ -148,7 +229,9 @@ pub(crate) fn extract(
             }
         }
     }
-    nonempty(mesh)
+    let mesh = nonempty(mesh)?;
+    progress(100, None)?;
+    Ok(mesh)
 }
 
 #[derive(Clone, Copy)]
@@ -204,8 +287,8 @@ struct SeamEdges {
 }
 
 fn mixed(values: [f32; 8]) -> bool {
-    let signs = values.map(|v| v < 0.);
-    signs[1..].iter().any(|&sign| sign != signs[0])
+    let sign = values[0] < 0.;
+    values[1..].iter().any(|&v| (v < 0.) != sign)
 }
 
 fn polygonize(
@@ -307,6 +390,7 @@ fn polygonize(
 // A 64-cell tile needs 65 point bits per row. The ancestors include a clipped
 // halo, but halve at every step, so their rows are always narrower.
 const TILE: usize = 64;
+const TILES_PER_GROUP: usize = 4;
 
 #[derive(Clone, Copy)]
 struct Region {
@@ -384,16 +468,22 @@ const MEMO_SLOTS: usize = 1 << 17;
 
 struct CoarseSampler {
     memo: Vec<(u64, f32)>,
-    pending: Vec<(u64, usize)>,
+    batch: usize,
+    pending: Vec<(Option<u64>, usize, usize)>,
+    indices: HashMap<u64, usize>,
+    shared: Vec<(usize, usize, usize)>,
     points: Vec<[f32; 3]>,
 }
 
 impl CoarseSampler {
-    fn new() -> Self {
+    fn new(batch: usize) -> Self {
         Self {
             memo: vec![(0, 0.); MEMO_SLOTS],
-            pending: Vec::with_capacity(1024),
-            points: Vec::with_capacity(1024),
+            batch,
+            pending: Vec::with_capacity(batch),
+            indices: HashMap::new(),
+            shared: Vec::new(),
+            points: Vec::with_capacity(batch),
         }
     }
 
@@ -405,54 +495,104 @@ impl CoarseSampler {
     fn sample(
         &mut self,
         cells: usize,
-        ids: impl Iterator<Item = usize>,
+        last: bool,
+        regions: &mut [Option<Refinement>],
         sdf: &mut impl FnMut(&[[f32; 3]]) -> Result<Vec<f32>>,
-        mut store: impl FnMut(usize, f32),
     ) -> Result<()> {
-        for id in ids {
-            // Every grid handled here has fewer than 2^34 vertices.
-            let key = ((cells as u64) << 34) | id as u64;
-            let (cached, value) = self.memo[Self::index(key)];
-            if cached == key {
-                store(id, value);
-            } else {
-                self.pending.push((key, id));
-                self.points.push(point(id, cells));
-                if self.points.len() == 1024 {
-                    self.flush(sdf, &mut store)?;
+        let grid = Grid::new(cells);
+        for slot in 0..regions.len() {
+            let Some(refinement) = &regions[slot] else {
+                continue;
+            };
+            let region = refinement.region;
+            let [min_x, min_y, min_z] = region.lo;
+            for z in min_z..=region.hi[2] {
+                for y in min_y..=region.hi[1] {
+                    let row = region.row(y, z);
+                    let start = grid.id([min_x, y, z]);
+                    let bits = regions[slot].as_ref().unwrap().queries[row];
+                    for dx in set_bits(bits) {
+                        let id = start + dx;
+                        let dest = row * region.width[0] + dx;
+                        // Every grid handled here has fewer than 2^34 vertices.
+                        let key = ((cells as u64) << 34) | id as u64;
+                        // Interior points of final tiles cannot be reused.
+                        let reusable = !last
+                            || dx == 0
+                            || dx + 1 == region.width[0]
+                            || y == min_y
+                            || y == region.hi[1]
+                            || z == min_z
+                            || z == region.hi[2];
+                        let (cached, value) = if reusable {
+                            self.memo[Self::index(key)]
+                        } else {
+                            (0, 0.)
+                        };
+                        if cached == key {
+                            regions[slot].as_mut().unwrap().values[dest] = value;
+                        } else {
+                            if reusable {
+                                match self.indices.entry(key) {
+                                    std::collections::hash_map::Entry::Occupied(entry) => {
+                                        self.shared.push((*entry.get(), slot, dest));
+                                        continue;
+                                    }
+                                    std::collections::hash_map::Entry::Vacant(entry) => {
+                                        entry.insert(self.points.len());
+                                    }
+                                }
+                            }
+                            self.pending.push((reusable.then_some(key), slot, dest));
+                            self.points.push(point(id, cells));
+                            if self.points.len() == self.batch {
+                                self.flush(regions, sdf)?;
+                            }
+                        }
+                    }
                 }
             }
         }
         if !self.points.is_empty() {
-            self.flush(sdf, &mut store)?;
+            self.flush(regions, sdf)?;
         }
         Ok(())
     }
 
     fn flush(
         &mut self,
+        regions: &mut [Option<Refinement>],
         sdf: &mut impl FnMut(&[[f32; 3]]) -> Result<Vec<f32>>,
-        store: &mut impl FnMut(usize, f32),
     ) -> Result<()> {
         let values = eval(&self.points, sdf)?;
-        for ((key, id), value) in self.pending.drain(..).zip(values) {
-            self.memo[Self::index(key)] = (key, value);
-            store(id, value);
+        for ((key, slot, dest), &value) in self.pending.drain(..).zip(&values) {
+            if let Some(key) = key {
+                self.memo[Self::index(key)] = (key, value);
+            }
+            regions[slot].as_mut().unwrap().values[dest] = value;
         }
+        for (index, slot, dest) in self.shared.drain(..) {
+            regions[slot].as_mut().unwrap().values[dest] = values[index];
+        }
+        self.indices.clear();
         self.points.clear();
         Ok(())
     }
 }
 
-fn refine_region(
+struct Refinement {
+    region: Region,
+    values: Vec<f32>,
+    candidates: Vec<u128>,
+    queries: Vec<u128>,
+}
+
+fn plan_refinement(
     parent: Region,
     coarse: &[f32],
     region: Region,
-    cells: usize,
     last: bool,
-    sampler: &mut CoarseSampler,
-    sdf: &mut impl FnMut(&[[f32; 3]]) -> Result<Vec<f32>>,
-) -> Result<Option<(Vec<f32>, Vec<u128>)>> {
+) -> Option<Refinement> {
     let [width, height, depth] = region.width;
     let [min_x, min_y, min_z] = region.lo;
     let [_, max_y, max_z] = region.hi;
@@ -481,7 +621,7 @@ fn refine_region(
         }
     }
     if !halo.iter().any(|&row| row != 0) {
-        return Ok(None);
+        return None;
     }
 
     let mut needed = Vec::new();
@@ -510,43 +650,34 @@ fn refine_region(
     // Exclude even/even/even points from the decoder queries.
     let odd_x = 0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaau128 >> (min_x & 1);
     let mut values = vec![0.; width * height * depth];
-    let grid = Grid::new(cells);
-    let query_row = |y: usize, z: usize| {
-        let bits = halo[region.row(y, z)];
-        if (z | y) & 1 == 0 { bits & odd_x } else { bits }
-    };
     for z in min_z..=max_z {
         for y in min_y..=max_y {
             let row = region.row(y, z);
             let target = if last { needed[row] } else { point_mask };
-            for dx in set_bits(target & !query_row(y, z)) {
+            if (z | y) & 1 == 0 {
+                halo[row] &= odd_x;
+            }
+            for dx in set_bits(target & !halo[row]) {
                 let xyz = [min_x + dx, y, z];
                 values[row * width + dx] = interpolate(parent, coarse, xyz);
             }
         }
     }
-    let queries = (min_z..=max_z).flat_map(|z| {
-        (min_y..=max_y).flat_map(move |y| {
-            let start = grid.id([min_x, y, z]);
-            set_bits(query_row(y, z)).map(move |dx| start + dx)
-        })
-    });
-    let store = |id, value| {
-        values[region.index(grid.coords(id))] = value;
-    };
-    if last {
-        sample(cells, queries, sdf, store)?;
-    } else {
-        sampler.sample(cells, queries, sdf, store)?;
-    }
-    Ok(Some((values, candidates)))
+    Some(Refinement {
+        region,
+        values,
+        candidates,
+        queries: halo,
+    })
 }
 
 fn extract_tiled(
     resolution: usize,
     base: usize,
     values: &[f32],
+    batch: usize,
     sdf: &mut impl FnMut(&[[f32; 3]]) -> Result<Vec<f32>>,
+    progress: &mut impl FnMut(usize, Option<(usize, usize)>) -> Result<()>,
 ) -> Result<Mesh> {
     (resolution + 1)
         .checked_pow(3)
@@ -556,62 +687,114 @@ fn extract_tiled(
     let mut mesh = empty_mesh();
     let mut local_edges = HashMap::new();
     let mut seam_edges = SeamEdges::default();
-    let mut levels = Vec::new();
-    let mut sampler = CoarseSampler::new();
+    let mut sampler = CoarseSampler::new(batch);
+    let mut profile = std::env::var_os("TRIPOSG_PROFILE_SURFACE").map(|_| {
+        vec![
+            (0usize, 0usize, std::time::Duration::ZERO);
+            resolution.ilog2() as usize - base.ilog2() as usize
+        ]
+    });
+    let started = profile.as_ref().map(|_| std::time::Instant::now());
+    let axis_tiles = resolution.div_ceil(TILE);
+    let total_tiles = axis_tiles.pow(3);
     for z in (0..resolution).step_by(TILE) {
         for y in (0..resolution).step_by(TILE) {
-            'tile: for x in (0..resolution).step_by(TILE) {
-                let lo = [x, y, z];
-                let tile = Region::new(lo, lo.map(|v| (v + TILE).min(resolution)));
-                levels.clear();
-                levels.push((resolution, tile));
-                while let Some(&(cells, region)) = levels.last() {
-                    if cells == base {
-                        break;
+            for start in (0..resolution).step_by(TILE * TILES_PER_GROUP) {
+                let mut done = (z / TILE * axis_tiles + y / TILE) * axis_tiles + start / TILE;
+                progress(20 + 80 * done / total_tiles, Some((done, total_tiles)))?;
+                let end = (start + TILE * TILES_PER_GROUP).min(resolution);
+                let mut levels = Vec::new();
+                let mut regions = Vec::new();
+                for x in (start..end).step_by(TILE) {
+                    let lo = [x, y, z];
+                    let tile = Region::new(lo, lo.map(|v| (v + TILE).min(resolution)));
+                    let mut tile_levels = vec![tile];
+                    let mut cells = resolution;
+                    let mut parent = tile;
+                    while cells > base {
+                        cells /= 2;
+                        parent = parent.parent(cells);
+                        if cells > base {
+                            tile_levels.push(parent);
+                        }
                     }
-                    levels.push((cells / 2, region.parent(cells / 2)));
-                }
-                let (_, mut parent) = levels.pop().unwrap();
-                let [bx, by, bz] = parent.lo;
-                let [ex, ey, ez] = parent.hi;
-                let mut coarse = Vec::with_capacity(parent.width.iter().product());
-                for zz in bz..=ez {
-                    for yy in by..=ey {
-                        coarse.extend_from_slice(
-                            &values[base_grid.id([bx, yy, zz])..=base_grid.id([ex, yy, zz])],
-                        );
-                    }
-                }
-                let mut candidates = Vec::new();
-                while let Some((cells, region)) = levels.pop() {
-                    let Some((next, rows)) = refine_region(
-                        parent,
-                        &coarse,
-                        region,
-                        cells,
-                        cells == resolution,
-                        &mut sampler,
-                        sdf,
-                    )?
-                    else {
-                        continue 'tile;
-                    };
-                    (coarse, candidates) = (next, rows);
-                    parent = region;
-                }
-                local_edges.clear();
-                for zz in z..tile.hi[2] {
-                    for yy in y..tile.hi[1] {
-                        for dx in set_bits(candidates[tile.row(yy, zz)]) {
-                            let xyz = [x + dx, yy, zz];
-                            polygonize(
-                                resolution,
-                                grid.cube(xyz),
-                                tile.cube(xyz, &coarse),
-                                &mut mesh,
-                                &mut local_edges,
-                                Some((&mut seam_edges, grid, tile)),
+                    let [bx, by, bz] = parent.lo;
+                    let [ex, ey, ez] = parent.hi;
+                    let mut coarse = Vec::with_capacity(parent.width.iter().product());
+                    for zz in bz..=ez {
+                        for yy in by..=ey {
+                            coarse.extend_from_slice(
+                                &values[base_grid.id([bx, yy, zz])..=base_grid.id([ex, yy, zz])],
                             );
+                        }
+                    }
+                    levels.push(tile_levels);
+                    regions.push(Some(Refinement {
+                        region: parent,
+                        values: coarse,
+                        candidates: Vec::new(),
+                        queries: Vec::new(),
+                    }));
+                }
+                // Only tiles at the same level are independent. Pool their
+                // queries, then scatter results before advancing that level.
+                let mut cells = base;
+                while cells < resolution && regions.iter().any(Option::is_some) {
+                    cells *= 2;
+                    let last = cells == resolution;
+                    for (slot, tile_levels) in regions.iter_mut().zip(&mut levels) {
+                        if let Some(parent) = slot.take() {
+                            let region = tile_levels.pop().unwrap();
+                            *slot = plan_refinement(parent.region, &parent.values, region, last);
+                        }
+                    }
+                    let level = (cells.ilog2() - base.ilog2() - 1) as usize;
+                    sampler.sample(cells, last, &mut regions, &mut |points| {
+                        let stats = profile.as_mut().map(|levels| &mut levels[level]);
+                        let began = stats.as_ref().map(|_| std::time::Instant::now());
+                        let decoded = sdf(points)?;
+                        if let Some((samples, batches, time)) = stats {
+                            *samples += points.len();
+                            *batches += 1;
+                            *time += began.unwrap().elapsed();
+                        }
+                        progress(20 + 80 * done / total_tiles, Some((done, total_tiles)))?;
+                        Ok(decoded)
+                    })?;
+                }
+                // Keep polygonization and seam eviction in the original tile order.
+                for region in regions {
+                    done += 1;
+                    if let Some(Refinement {
+                        region: tile,
+                        values,
+                        candidates,
+                        ..
+                    }) = region
+                    {
+                        local_edges.clear();
+                        let x = tile.lo[0];
+                        for zz in z..tile.hi[2] {
+                            for yy in y..tile.hi[1] {
+                                for dx in set_bits(candidates[tile.row(yy, zz)]) {
+                                    let xyz = [x + dx, yy, zz];
+                                    let corners = tile.cube(xyz, &values);
+                                    if !mixed(corners) {
+                                        continue;
+                                    }
+                                    polygonize(
+                                        resolution,
+                                        grid.cube(xyz),
+                                        corners,
+                                        &mut mesh,
+                                        &mut local_edges,
+                                        Some((&mut seam_edges, grid, tile)),
+                                    );
+                                }
+                            }
+                        }
+                        if done < total_tiles {
+                            progress(20 + 80 * done / total_tiles, Some((done, total_tiles)))?;
                         }
                     }
                 }
@@ -630,7 +813,28 @@ fn extract_tiled(
             .retain(|&(a, b), _| grid.coords(a)[2] == next_z && grid.coords(b)[2] == next_z);
         seam_edges.rows.clear();
     }
-    nonempty(mesh)
+    let mesh = nonempty(mesh)?;
+    if let (Some(profile), Some(started)) = (profile, started) {
+        let decode_time = profile
+            .iter()
+            .map(|entry| entry.2)
+            .sum::<std::time::Duration>();
+        for (level, (samples, batches, time)) in profile.into_iter().enumerate() {
+            eprintln!(
+                "TripoSG surface {}: {samples} exact points, {batches} decoder batches, {:.2}s decoding",
+                base << (level + 1),
+                time.as_secs_f64()
+            );
+        }
+        eprintln!(
+            "TripoSG tiled surface: {:.2}s outside decoder, {} vertices, {} triangles",
+            started.elapsed().saturating_sub(decode_time).as_secs_f64(),
+            mesh.vertices.len(),
+            mesh.triangles.len()
+        );
+    }
+    progress(100, Some((total_tiles, total_tiles)))?;
+    Ok(mesh)
 }
 
 #[cfg(test)]
@@ -720,10 +924,76 @@ mod tests {
 
         let mut values = Vec::new();
         sample(64, 0..65usize.pow(3), &mut field, |_, v| values.push(v)).unwrap();
-        let tiled = extract_tiled(256, 64, &values, &mut field).unwrap();
+        let mut percentages = Vec::new();
+        let tiled = extract_tiled(256, 64, &values, 4096, &mut field, &mut |done, tiles| {
+            let (finished, total) = tiles.unwrap();
+            assert!(finished <= total);
+            assert_eq!(done, 20 + 80 * finished / total);
+            percentages.push(done);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(percentages.first(), Some(&20));
+        assert_eq!(percentages.last(), Some(&100));
+        assert!(percentages.windows(2).all(|pair| pair[0] <= pair[1]));
         let dense = extract(256, field).unwrap();
         assert_eq!(tiled.vertices.len(), dense.vertices.len());
         assert_eq!(triangles(tiled), triangles(dense));
+    }
+
+    #[test]
+    fn sampler_combines_partial_batches_and_scatters_to_each_tile() {
+        let refinement = |x| {
+            Some(Refinement {
+                region: Region::new([x, 0, 0], [x + 1, 0, 0]),
+                values: vec![0.; 2],
+                candidates: Vec::new(),
+                queries: vec![0b11],
+            })
+        };
+        let mut regions = [refinement(0), refinement(2)];
+        let mut calls = 0;
+        CoarseSampler::new(BATCH)
+            .sample(4, true, &mut regions, &mut |points| {
+                calls += 1;
+                assert_eq!(points.len(), 4);
+                Ok(points.iter().map(|p| p[0]).collect())
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        for (slot, region) in regions.into_iter().enumerate() {
+            let expected = [slot * 2, slot * 2 + 1].map(|id| point(id, 4)[0]);
+            assert_eq!(region.unwrap().values.as_slice(), &expected);
+        }
+    }
+
+    #[test]
+    fn sampler_reuses_exact_final_boundary_values_within_and_across_batches() {
+        let refinement = |x| {
+            Some(Refinement {
+                region: Region::new([x, 0, 0], [x + 1, 0, 0]),
+                values: vec![f32::NAN; 2],
+                candidates: vec![],
+                queries: vec![0b11],
+            })
+        };
+        for batch in [2, 4] {
+            let mut regions = [refinement(0), refinement(1)];
+            let mut sampled = Vec::new();
+            CoarseSampler::new(batch)
+                .sample(4, true, &mut regions, &mut |points| {
+                    sampled.extend(points.iter().map(|p| p[0]));
+                    Ok(points.iter().map(|p| p[0]).collect())
+                })
+                .unwrap();
+            assert_eq!(sampled, [0, 1, 2].map(|id| point(id, 4)[0]));
+            for (slot, region) in regions.into_iter().enumerate() {
+                assert_eq!(
+                    region.unwrap().values,
+                    [slot, slot + 1].map(|id| point(id, 4)[0])
+                );
+            }
+        }
     }
 
     #[test]
