@@ -4,7 +4,7 @@ pub use mage_inference::{attention, gpu};
 pub use mage_inference::{gguf, input, q4};
 
 #[cfg(feature = "vulkan")]
-mod f32_projection;
+use mage_inference::resident::f32_projection;
 pub mod mesh;
 pub mod model;
 mod surface;
