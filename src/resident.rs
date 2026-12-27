@@ -303,6 +303,15 @@ impl<'a> MeshDecoder<'a> {
     }
 }
 
+#[test]
+fn mesh_batches_respect_working_memory_and_device_limits() {
+    assert_eq!(mesh_tile_batch(1024 * MIB, 64 * MIB, 65535), 4096);
+    assert_eq!(mesh_tile_batch(512 * MIB, 64 * MIB, 65535), 2048);
+    assert_eq!(mesh_tile_batch(511 * MIB, 64 * MIB, 65535), 1024);
+    assert_eq!(mesh_tile_batch(4096 * MIB, 32 * MIB, 65535), 2048);
+    assert_eq!(mesh_tile_batch(4096 * MIB, 64 * MIB, 2048), 2048);
+}
+
 fn mesh_tile_batch(headroom: u64, max_binding: u64, max_dispatch: u32) -> usize {
     let baseline = crate::surface::BATCH;
     [4 * baseline, 2 * baseline]
