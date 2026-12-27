@@ -9,9 +9,10 @@ pub mod mesh;
 pub mod model;
 mod surface;
 
-#[cfg(feature = "vulkan")]
-pub use model::generate_with_progress_on_adapter;
 pub use model::{
-    Cancelled, Options, Progress, Stage, generate, generate_with_progress,
+    Cancelled, Options, Progress, Stage, generate, generate_multi, generate_multi_with_progress,
+    generate_multi_with_progress_and_vram_limit, generate_with_progress,
     generate_with_progress_and_vram_limit,
 };
+#[cfg(feature = "vulkan")]
+pub use model::{generate_multi_with_progress_on_adapter, generate_with_progress_on_adapter};

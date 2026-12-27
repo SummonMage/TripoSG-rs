@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "executable": "triposg-mesh",
+  "operations": {
+    "triposg.mesh": {
+      "args": [
+        "--image",
+        "@image.png",
+        {
+          "if": "image2.png",
+          "args": [
+            "--image",
+            "@image2.png"
+          ]
+        },
+        {
+          "if": "image3.png",
+          "args": [
+            "--image",
+            "@image3.png"
+          ]
+        },
+        {
+          "if": "image4.png",
+          "args": [
+            "--image",
+            "@image4.png"
+          ]
+        },
+        {
+          "if": "image5.png",
+          "args": [
+            "--image",
+            "@image5.png"
+          ]
+        },
+        {
+          "if": "image6.png",
+          "args": [
+            "--image",
+            "@image6.png"
+          ]
+        },
+        {
+          "if": "image7.png",
+          "args": [
+            "--image",
+            "@image7.png"
+          ]
+        },
+        {
+          "if": "image8.png",
+          "args": [
+            "--image",
+            "@image8.png"
+          ]
+        },
+        {
+          "if": "image9.png",
+          "args": [
+            "--image",
+            "@image9.png"
+          ]
+        },
+        {
+          "if": "image10.png",
+          "args": [
+            "--image",
+            "@image10.png"
+          ]
+        },
+        {
+          "if": "image11.png",
+          "args": [
+            "--image",
+            "@image11.png"
+          ]
+        },
+        {
+          "if": "image12.png",
+          "args": [
+            "--image",
+            "@image12.png"
+          ]
+        },
+        "--seed",
+        "$seed",
+        "--steps",
+        "$steps",
+        "--resolution",
+        "$resolution",
+        "--out",
+        "!result.glb"
+      ],
+      "params": {
+        "seed": "u32",
+        "steps": "u32",
+        "resolution": "u32"
+      }
+    }
+  }
+}

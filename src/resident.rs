@@ -788,7 +788,7 @@ fn buffer(device: &wgpu::Device, size: u64, usage: Usage, mapped_at_creation: bo
 pub(super) fn denoise(
     gpu: &Vulkan,
     weights: &Weights,
-    image: &Tensor,
+    image: &[Tensor],
     z: &Tensor,
     options: Options,
     vram_limit: Option<u64>,
@@ -810,19 +810,20 @@ pub(super) fn denoise(
 fn denoise_inner(
     gpu: &Vulkan,
     weights: &Weights,
-    image: &Tensor,
+    images: &[Tensor],
     z: &Tensor,
     options: Options,
     vram_limit: Option<u64>,
     progress: &mut impl FnMut(usize) -> Result<()>,
 ) -> Result<Tensor> {
-    let (image_rows, _) = image.dims2()?;
+    let (image_rows, _) = images[0].dims2()?;
     let mut device = Resident::new(gpu, weights, options, image_rows, vram_limit)?;
     let tensor_data = |device: &mut Resident<'_>, tensor: &Tensor| {
         let (storage, layout) = tensor.storage_and_layout();
         device.data(f32_slice(&storage, layout)?)
     };
-    let image = tensor_data(&mut device, image)?;
+    let mut image = tensor_data(&mut device, &images[0])?;
+    let mut current = 0;
     let use_guidance = options.guidance != 1.;
     let zero = if use_guidance
         && (0..BLOCKS).any(|index| {
@@ -845,6 +846,12 @@ fn denoise_inner(
     let retain_image_kv = device.limit > 1024 * MIB;
     for i in 0..options.steps {
         let start = Instant::now();
+        let view = super::view_at(i, options.steps, images.len());
+        if view != current {
+            image_kv = ImageKeys::default();
+            image = tensor_data(&mut device, &images[view])?;
+            current = view;
+        }
         let t = 1000. * (1. - i as f64 / options.steps as f64);
         let mut time = vec![0f32; WIDTH];
         for j in 0..WIDTH / 2 {

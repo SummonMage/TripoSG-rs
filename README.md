@@ -1,7 +1,7 @@
 # TripoSG-rs
 
 Standalone Rust inference for the official TripoSG image-to-shape checkpoint.
-It reads an alpha-masked PNG and writes an untextured GLB without Python, CUDA,
+It reads one or more alpha-masked PNGs and writes an untextured GLB without Python, CUDA,
 or a hosted account. This is not integrated into Arcana yet.
 
 ## Run on Linux
@@ -19,7 +19,20 @@ quantized files or Tripo Studio model IDs.
 ```sh
 cargo build --release --locked
 target/release/triposg /path/to/checkpoint masked.png output.glb --seed 17
+target/release/triposg /path/to/checkpoint front.png output.glb \
+  --reference side.png --reference back.png --seed 17
 ```
+
+Use the clearest full view first. Repeat `--reference` for other full views,
+not detail crops. Starting halfway through denoising, every fourth step except
+the final step uses a rotating secondary view. Very short schedules may not
+use all views. This is experimental, not camera-calibrated reconstruction.
+
+In Rust, pass a nonempty slice of paths to `generate_multi`, or a slice of
+`RgbaImage` values to `generate_multi_with_progress`,
+`generate_multi_with_progress_and_vram_limit` or the Vulkan-only
+`generate_multi_with_progress_on_adapter`. Encoding progress counts 24 layers
+per view. Passing one view uses the same path as the single-image APIs.
 
 The default is 50 steps, 2,048 latent tokens, guidance 7, and a 128-cell grid per
 axis. Reducing steps, tokens, or grid resolution reduces compute but can

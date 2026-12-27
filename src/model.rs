@@ -371,6 +371,8 @@ fn pixels(rgba: &RgbaImage) -> Result<Tensor> {
     Ok(Tensor::from_vec(data, (1, 3, 224, 224), CPU)?)
 }
 
+const ENCODER_LAYERS: usize = 24;
+
 fn encode(
     w: &Weights,
     a: &Attention,
@@ -432,7 +434,7 @@ fn encode(
         0,
     )?;
     let mut x = (Tensor::cat(&[cls, patches], 0)? + pos)?;
-    for i in 0..24 {
+    for i in 0..ENCODER_LAYERS {
         let p = format!("encoder.layer.{i}");
         let h = w.norm(&format!("{p}.norm1"), &x, 1e-6)?;
         let q = w.project(&format!("{p}.attention.attention.query"), &h)?;
@@ -936,18 +938,28 @@ fn valid_resolution(resolution: usize) -> bool {
 
 /// Generate a mesh from a masked image and the official TripoSG safetensors.
 pub fn generate(root: &Path, input: &Path, options: Options) -> Result<Mesh> {
+    generate_multi(root, &[input], options)
+}
+
+/// Generate one mesh from one or more masked image files of the same object.
+pub fn generate_multi(root: &Path, inputs: &[impl AsRef<Path>], options: Options) -> Result<Mesh> {
     options.validate()?;
-    let input = image::open(input)?.into_rgba8();
+    let inputs = inputs
+        .iter()
+        .map(|path| image::open(path).map(|image| image.into_rgba8()))
+        .collect::<image::ImageResult<Vec<_>>>()?;
     let stamp = Instant::now();
-    generate_with_progress(root, &input, options, |p| {
+    generate_multi_with_progress(root, &inputs, options, |p| {
         let elapsed = stamp.elapsed().as_secs_f32();
         match p {
             Progress {
                 stage: Stage::Encoding,
-                completed: 24,
+                completed,
+                total: Some(total),
                 ..
-            } => {
-                eprintln!("image encoded in {elapsed:.1}s");
+            } if completed == total => {
+                let label = if inputs.len() == 1 { "image" } else { "images" };
+                eprintln!("{label} encoded in {elapsed:.1}s");
             }
             Progress {
                 stage: Stage::Denoising,
@@ -981,6 +993,17 @@ pub fn generate_with_progress(
     generate_with_progress_and_vram_limit(root, input, options, None, progress)
 }
 
+/// Anchor the shape to the first view and rotate other views into later steps.
+/// Encoding progress spans all input images.
+pub fn generate_multi_with_progress(
+    root: &Path,
+    inputs: &[RgbaImage],
+    options: Options,
+    progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<Mesh> {
+    generate_multi_with_progress_and_vram_limit(root, inputs, options, None, progress)
+}
+
 /// Like [`generate_with_progress`], with a limit on explicitly allocated resident
 /// denoiser buffers and on attention buffers per dispatch. This is not a limit
 /// on driver overhead or on other GPU processes.
@@ -991,9 +1014,26 @@ pub fn generate_with_progress_and_vram_limit(
     vram_limit_bytes: Option<u64>,
     progress: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<Mesh> {
+    generate_multi_with_progress_and_vram_limit(
+        root,
+        std::slice::from_ref(input),
+        options,
+        vram_limit_bytes,
+        progress,
+    )
+}
+
+/// Multi-reference counterpart of [`generate_with_progress_and_vram_limit`].
+pub fn generate_multi_with_progress_and_vram_limit(
+    root: &Path,
+    inputs: &[RgbaImage],
+    options: Options,
+    vram_limit_bytes: Option<u64>,
+    progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<Mesh> {
     generate_impl(
         root,
-        input,
+        inputs,
         options,
         vram_limit_bytes,
         #[cfg(feature = "vulkan")]
@@ -1010,6 +1050,26 @@ pub fn generate_with_progress_and_vram_limit(
 pub fn generate_with_progress_on_adapter(
     root: &Path,
     input: &RgbaImage,
+    options: Options,
+    adapter: &wgpu::AdapterInfo,
+    vram_limit_bytes: Option<u64>,
+    progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<Mesh> {
+    generate_multi_with_progress_on_adapter(
+        root,
+        std::slice::from_ref(input),
+        options,
+        adapter,
+        vram_limit_bytes,
+        progress,
+    )
+}
+
+/// Multi-reference counterpart of [`generate_with_progress_on_adapter`].
+#[cfg(feature = "vulkan")]
+pub fn generate_multi_with_progress_on_adapter(
+    root: &Path,
+    inputs: &[RgbaImage],
     mut options: Options,
     adapter: &wgpu::AdapterInfo,
     vram_limit_bytes: Option<u64>,
@@ -1018,7 +1078,7 @@ pub fn generate_with_progress_on_adapter(
     options.vulkan = true;
     generate_impl(
         root,
-        input,
+        inputs,
         options,
         vram_limit_bytes,
         Some(adapter),
@@ -1026,15 +1086,27 @@ pub fn generate_with_progress_on_adapter(
     )
 }
 
+// Anchor coarse geometry and the last step to the first view.
+fn view_at(step: usize, steps: usize, views: usize) -> usize {
+    let start = steps / 2;
+    if views < 2 || step < start || step + 1 == steps || !(step - start).is_multiple_of(4) {
+        return 0;
+    }
+    1 + ((step - start) / 4) % (views - 1)
+}
+
 fn generate_impl(
     root: &Path,
-    input: &RgbaImage,
+    inputs: &[RgbaImage],
     options: Options,
     vram_limit_bytes: Option<u64>,
     #[cfg(feature = "vulkan")] adapter: Option<&wgpu::AdapterInfo>,
     mut progress: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<Mesh> {
     options.validate()?;
+    if inputs.is_empty() {
+        return Err("expected at least one reference image".into());
+    }
     let mut report = |update| -> Result<()> {
         if progress(update).is_break() {
             return Err(Cancelled.into());
@@ -1057,13 +1129,18 @@ fn generate_impl(
         adapter,
     )?;
     emit(Stage::Preparing, 1, Some(1))?;
-    emit(Stage::Encoding, 0, Some(24))?;
-    let image = encode(
-        &Weights::open(root, "image_encoder_dinov2/model.safetensors")?,
-        &a,
-        &pixels(input)?,
-        |n| emit(Stage::Encoding, n, Some(24)),
-    )?;
+    let total = Some(ENCODER_LAYERS * inputs.len());
+    emit(Stage::Encoding, 0, total)?;
+    let image = {
+        let encoder = Weights::open(root, "image_encoder_dinov2/model.safetensors")?;
+        let mut views = Vec::with_capacity(inputs.len());
+        for (i, input) in inputs.iter().enumerate() {
+            views.push(encode(&encoder, &a, &pixels(input)?, |n| {
+                emit(Stage::Encoding, i * ENCODER_LAYERS + n, total)
+            })?);
+        }
+        views
+    };
     emit(Stage::Denoising, 0, Some(options.steps))?;
     let mut rng = Noise::new(options.seed);
     let z = Tensor::from_vec(rng.latent(options.tokens * 64), (options.tokens, 64), CPU)?;
@@ -1106,16 +1183,21 @@ fn generate_impl(
 fn denoise_cpu(
     weights: &Weights,
     a: &Attention,
-    image: &Tensor,
+    images: &[Tensor],
     mut z: Tensor,
     options: Options,
     mut progress: impl FnMut(usize) -> Result<()>,
 ) -> Result<Tensor> {
     let w = FlowWeights::new(weights, a);
-    let zero = image.zeros_like()?;
+    let zero = images[0].zeros_like()?;
     let mut conditioned_kv = ImageKv::default();
     let mut null_kv = ImageKv::default();
     for i in 0..options.steps {
+        let view = view_at(i, options.steps, images.len());
+        if i > 0 && view != view_at(i - 1, options.steps, images.len()) {
+            conditioned_kv = ImageKv::default();
+        }
+        let image = &images[view];
         let timestep = 1000. * (1. - i as f64 / options.steps as f64);
         let pred = flow(&w, a, &z, image, timestep, &mut conditioned_kv)?;
         let pred = if options.guidance == 1. {
@@ -1133,6 +1215,50 @@ fn denoise_cpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_anchors_geometry_and_supports_rotate() {
+        assert!((0..50).all(|i| view_at(i, 50, 1) == 0));
+        assert!((0..25).all(|i| view_at(i, 50, 4) == 0));
+        assert_eq!(view_at(49, 50, 4), 0);
+        let support: Vec<_> = (0..50)
+            .map(|i| view_at(i, 50, 4))
+            .filter(|&v| v != 0)
+            .collect();
+        assert_eq!(support, [1, 2, 3, 1, 2, 3]);
+    }
+
+    #[test]
+    fn multi_view_encoding_progress_counts_every_layer() {
+        let inputs = [RgbaImage::new(1, 1), RgbaImage::new(1, 1)];
+        let result = generate_multi_with_progress(
+            Path::new("missing-model"),
+            &inputs,
+            Options::default(),
+            |p| {
+                if p.stage == Stage::Encoding {
+                    assert_eq!((p.completed, p.total), (0, Some(48)));
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            },
+        );
+        assert!(result.err().unwrap().is::<Cancelled>());
+    }
+
+    #[test]
+    fn no_views_rejected_before_model_access() {
+        let result = generate_multi_with_progress(
+            Path::new("missing-model"),
+            &[],
+            Options::default(),
+            |_| panic!("unexpected progress"),
+        );
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "expected at least one reference image"
+        );
+    }
 
     #[test]
     fn accepts_high_resolution_only_for_supported_refinement_grids() {
@@ -1220,13 +1346,14 @@ mod tests {
         let (image, z) = inputs(17, options.tokens)?;
 
         let start = Instant::now();
+        let images = &[image];
         let expected =
-            denoise_cpu(&w, &a, &image, z.clone(), options, |_| Ok(()))?.to_vec2::<f32>()?;
+            denoise_cpu(&w, &a, images, z.clone(), options, |_| Ok(()))?.to_vec2::<f32>()?;
         let cpu_elapsed = start.elapsed();
         for (limit, label) in [(None, "default"), (Some(1 << 30), "1 GiB")] {
             let start = Instant::now();
             let mut checkpoints = Vec::new();
-            let actual = resident::denoise(&gpu, &w, &image, &z, options, limit, |n| {
+            let actual = resident::denoise(&gpu, &w, images, &z, options, limit, |n| {
                 checkpoints.push(n);
                 Ok(())
             })?
@@ -1271,7 +1398,7 @@ mod tests {
                 .ok()
                 .map(|gib| gib.parse::<u64>().map(|gib| gib << 30))
                 .transpose()?;
-            let output = resident::denoise(&gpu, &w, &image, &z, options, budget, |_| Ok(()))?;
+            let output = resident::denoise(&gpu, &w, &[image], &z, options, budget, |_| Ok(()))?;
             let elapsed = start.elapsed();
             assert_eq!(output.dims(), z.dims());
             assert!(
